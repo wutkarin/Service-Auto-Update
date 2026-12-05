@@ -1,0 +1,1072 @@
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.Playwright;
+using ServiceNowAutoUpdater.Helpers;
+using ServiceNowAutoUpdater.Models;
+
+namespace ServiceNowAutoUpdater.Services;
+
+/// <summary>
+/// บริการอัปเดตเคส (Ticket) บน ServiceNow Next Experience UI
+/// รองรับการระบุชื่อฟิลด์วันที่แบบไดนามิกต่อตาราง เช่น:
+/// - incident_task -> due_date
+/// - sc_task       -> u_estimated_delivery
+/// พร้อมตรวจสอบชนิดฟิลด์อัตโนมัติว่าเป็น Date/Time (glide_element_date_time) หรือ Date-only (glide_element_date)
+/// </summary>
+public sealed class ServiceNowTicketUpdater
+{
+    private readonly AppSettings _settings;
+    private readonly ServiceNowAuthService _authService;
+
+    private sealed record DateFieldInspection(
+        bool IsVisible,
+        string CurrentValue,
+        bool IsReadOnlyAttr,
+        bool HasGForm,
+        bool GFormDisabled,
+        bool IsDateOnlyField,
+        string? UserDateTimeFormat,
+        string? UserDateFormat,
+        string? ActivatedTabName,
+        string? HiddenParentDesc);
+
+    private sealed record StateTransitionPlan(
+        string Mode,
+        string? MatchedOptionValue,
+        string? ActionButtonSelector,
+        string? ActionButtonLabel,
+        List<string> AvailableOptions,
+        List<string> VisibleHeaderButtons);
+
+    public ServiceNowTicketUpdater(AppSettings settings, ServiceNowAuthService authService)
+    {
+        _settings = settings;
+        _authService = authService;
+    }
+
+    public async Task<TicketUpdateResult> UpdateTicketAsync(IPage page, TicketUpdateItem item)
+    {
+        var ticketNumber = item.TicketNumber.Trim();
+        var tableName = "unknown";
+        var dateFieldName = "due_date";
+        string? previousState = null;
+        string? previousDateValue = null;
+        string? appliedDateValue = item.DueDate;
+
+        try
+        {
+            if (string.IsNullOrWhiteSpace(item.TargetState) &&
+                string.IsNullOrWhiteSpace(item.DueDate) &&
+                item.TargetDueDateTime is null &&
+                item.ExtendDueDateByDays is null &&
+                string.IsNullOrWhiteSpace(item.WorkNotes))
+            {
+                throw new InvalidOperationException(
+                    $"เคส {ticketNumber} ไม่ได้ระบุค่าที่ต้องการอัปเดต");
+            }
+
+            tableName = !string.IsNullOrWhiteSpace(item.ExplicitTableName)
+                ? item.ExplicitTableName.Trim()
+                : ServiceNowRouteHelper.ResolveTableName(ticketNumber, _settings.TicketPrefixTableMap);
+
+            dateFieldName = !string.IsNullOrWhiteSpace(item.DateFieldName)
+                ? item.DateFieldName.Trim()
+                : ServiceNowRouteHelper.ResolveDateFieldName(tableName, _settings.TaskTableTargets);
+
+            var targetUrl = ServiceNowRouteHelper.BuildTicketDirectUrl(_settings.ServiceNowBaseUrl, tableName, ticketNumber);
+
+            Console.WriteLine("-------------------------------------------------------------------------");
+            var jobPrefix = string.IsNullOrWhiteSpace(item.JobName) ? "" : $"[{item.JobName}] ";
+            Console.WriteLine($"[TICKET] {jobPrefix}กำลังเปิดเคส {ticketNumber} (Table: {tableName}, DateField: {dateFieldName})");
+            Console.WriteLine($"[URL]    {targetUrl}");
+
+            var formFrame = await NavigateToTicketFormAsync(page, targetUrl);
+            await VerifyTicketRecordLoadedAsync(formFrame, ticketNumber, tableName);
+
+            previousState = await ReadCurrentStateDisplayAsync(formFrame, tableName);
+
+            if (!string.IsNullOrWhiteSpace(item.ExpectedCurrentState) &&
+                !string.Equals(previousState?.Trim(), item.ExpectedCurrentState.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine(
+                    $"[SKIP]   ข้ามเคส {ticketNumber}: สถานะปัจจุบันคือ '{previousState ?? "(ไม่ทราบ)"}' (ไม่ใช่ '{item.ExpectedCurrentState}')");
+                Console.ResetColor();
+
+                return new TicketUpdateResult
+                {
+                    JobName = item.JobName,
+                    TicketNumber = ticketNumber,
+                    TableName = tableName,
+                    DateFieldName = dateFieldName,
+                    PreviousState = previousState,
+                    TargetState = previousState,
+                    IsSuccess = true,
+                    IsSkipped = true
+                };
+            }
+
+            // 1) จัดการฟิลด์วันที่เป้าหมาย (เช่น incident_task.due_date หรือ sc_task.u_estimated_delivery)
+            var dateWasModified = false;
+            if (item.TargetDueDateTime.HasValue)
+            {
+                var outcome = await FillTargetDateTimeOnFormAsync(
+                    formFrame,
+                    tableName,
+                    dateFieldName,
+                    ticketNumber,
+                    item.TargetDueDateTime.Value);
+
+                previousDateValue = outcome.PreviousDateValue;
+                appliedDateValue = outcome.NewDateValue;
+                dateWasModified = true;
+            }
+            else if (item.ExtendDueDateByDays is > 0)
+            {
+                var extendOutcome = await ExtendDateFieldOnFormAsync(
+                    formFrame,
+                    tableName,
+                    dateFieldName,
+                    ticketNumber,
+                    item.ExtendDueDateByDays.Value);
+
+                previousDateValue = extendOutcome.PreviousDateValue;
+                appliedDateValue = extendOutcome.NewDateValue;
+
+                if (extendOutcome.IsSkipped)
+                {
+                    Console.ForegroundColor = ConsoleColor.Cyan;
+                    Console.WriteLine($"[SKIP]   ข้ามเคส {ticketNumber}: {extendOutcome.SkipReason}");
+                    Console.ResetColor();
+
+                    return new TicketUpdateResult
+                    {
+                        JobName = item.JobName,
+                        TicketNumber = ticketNumber,
+                        TableName = tableName,
+                        DateFieldName = dateFieldName,
+                        PreviousState = previousState,
+                        PreviousDueDate = previousDateValue,
+                        DueDate = previousDateValue,
+                        IsSuccess = true,
+                        IsSkipped = true
+                    };
+                }
+
+                dateWasModified = true;
+            }
+            else if (!string.IsNullOrWhiteSpace(item.DueDate))
+            {
+                previousDateValue = await FillExplicitDateFieldAsync(
+                    formFrame,
+                    tableName,
+                    dateFieldName,
+                    ticketNumber,
+                    item.DueDate);
+                appliedDateValue = item.DueDate.Trim();
+                dateWasModified = true;
+            }
+
+            // 2) เตรียมการเปลี่ยน State (ถ้ามีระบุ TargetState เช่น "Work In Progress")
+            ILocator? customSubmitButton = null;
+            var submitActionLabel = "Update";
+
+            if (!string.IsNullOrWhiteSpace(item.TargetState))
+            {
+                var transition = await ApplyStateOrResolveActionButtonAsync(
+                    formFrame,
+                    tableName,
+                    ticketNumber,
+                    previousState,
+                    item.TargetState);
+
+                if (transition.CustomSubmitButton is not null)
+                {
+                    customSubmitButton = transition.CustomSubmitButton;
+                    submitActionLabel = transition.ButtonLabel!;
+                }
+            }
+
+            // 3) กรอก Work notes (ถ้ามี)
+            if (!string.IsNullOrWhiteSpace(item.WorkNotes))
+            {
+                var resolvedNotes = item.WorkNotes
+                    .Replace("{OldDueDate}", previousDateValue ?? "-", StringComparison.OrdinalIgnoreCase)
+                    .Replace("{NewDueDate}", appliedDateValue ?? "-", StringComparison.OrdinalIgnoreCase);
+
+                await FillWorkNotesAsync(formFrame, tableName, resolvedNotes);
+            }
+
+            // 4) กดปุ่มบันทึก
+            var submitBtn = customSubmitButton ?? formFrame.Locator(ServiceNowLocators.UpdateButtonSelector).First;
+            await ClickActionButtonAndVerifySuccessAsync(page, formFrame, submitBtn, submitActionLabel, ticketNumber);
+
+            // 5) ตรวจสอบค่าจริงหลังบันทึก ([VERIFY]) ทั้ง State และฟิลด์วันที่เป้าหมาย
+            if (!string.IsNullOrWhiteSpace(item.TargetState) || (dateWasModified && !string.IsNullOrWhiteSpace(appliedDateValue)))
+            {
+                await VerifyAndEnsurePersistedAsync(
+                    page,
+                    targetUrl,
+                    tableName,
+                    dateFieldName,
+                    ticketNumber,
+                    expectedState: item.TargetState,
+                    expectedDateValue: dateWasModified ? appliedDateValue : null);
+            }
+
+            var updatedSummary = BuildUpdatedFieldsSummary(item, dateFieldName, previousState, previousDateValue, appliedDateValue);
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine($"[SUCCESS] อัปเดตเคส {ticketNumber} ({updatedSummary}) สำเร็จ!");
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = item.JobName,
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                DateFieldName = dateFieldName,
+                PreviousState = previousState,
+                TargetState = item.TargetState,
+                PreviousDueDate = previousDateValue,
+                DueDate = appliedDateValue,
+                IsSuccess = true
+            };
+        }
+        catch (Exception ex)
+        {
+            var screenshotPath = await CaptureErrorScreenshotAsync(page, ticketNumber);
+
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[ERROR] อัปเดตเคส {ticketNumber} ไม่สำเร็จ: {ex.Message}");
+            if (!string.IsNullOrWhiteSpace(screenshotPath))
+            {
+                Console.WriteLine($"[SCREENSHOT] บันทึกภาพหน้าจอไว้ที่: {screenshotPath}");
+            }
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = item.JobName,
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                DateFieldName = dateFieldName,
+                PreviousState = previousState,
+                TargetState = item.TargetState,
+                PreviousDueDate = previousDateValue,
+                DueDate = appliedDateValue,
+                IsSuccess = false,
+                ErrorMessage = ex.Message,
+                ScreenshotPath = screenshotPath
+            };
+        }
+    }
+
+    private async Task<IFrameLocator> NavigateToTicketFormAsync(IPage page, string targetUrl)
+    {
+        await page.GotoAsync(targetUrl, new PageGotoOptions
+        {
+            WaitUntil = WaitUntilState.DOMContentLoaded,
+            Timeout = _settings.ActionTimeoutMs
+        });
+
+        if (await _authService.WaitIfLoginRequiredAsync(page))
+        {
+            await page.GotoAsync(targetUrl, new PageGotoOptions
+            {
+                WaitUntil = WaitUntilState.DOMContentLoaded,
+                Timeout = _settings.ActionTimeoutMs
+            });
+        }
+
+        var iframeElement = page.Locator(ServiceNowLocators.MainFormIframeSelector);
+        await iframeElement.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Visible,
+            Timeout = _settings.ActionTimeoutMs
+        });
+
+        return page.FrameLocator(ServiceNowLocators.MainFormIframeSelector);
+    }
+
+    private async Task VerifyTicketRecordLoadedAsync(IFrameLocator formFrame, string ticketNumber, string tableName)
+    {
+        var sysIdInput = formFrame.Locator(ServiceNowLocators.RecordSysIdInputSelector);
+        await sysIdInput.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Attached,
+            Timeout = _settings.ActionTimeoutMs
+        });
+
+        var sysId = await sysIdInput.GetAttributeAsync("value");
+        if (string.IsNullOrWhiteSpace(sysId) || sysId == "-1")
+        {
+            var errorBannerText = await TryReadErrorBannerTextAsync(formFrame);
+            var detail = string.IsNullOrWhiteSpace(errorBannerText) ? "sys_id = -1 (Record not found)" : errorBannerText;
+            throw new InvalidOperationException(
+                $"ไม่พบเคสหมายเลข '{ticketNumber}' ในตาราง '{tableName}' ({detail})");
+        }
+
+        var numberInput = formFrame.Locator(ServiceNowLocators.GetReadonlyNumberSelector(tableName)).First;
+        if (await numberInput.CountAsync() > 0)
+        {
+            var loadedNumber = (await numberInput.InputValueAsync()).Trim();
+            if (!string.IsNullOrEmpty(loadedNumber) &&
+                !loadedNumber.Equals(ticketNumber, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"เลขเคสที่โหลดขึ้นมา '{loadedNumber}' ไม่ตรงกับเคสที่ต้องการ '{ticketNumber}'");
+            }
+        }
+    }
+
+    private static async Task<string?> ReadCurrentStateDisplayAsync(IFrameLocator formFrame, string tableName)
+    {
+        var body = formFrame.Locator("body");
+        return await body.EvaluateAsync<string?>(
+            @"(bodyEl, tbl) => {
+                const doc = bodyEl.ownerDocument;
+                const roInput = doc.getElementById(`sys_readonly.${tbl}.state`);
+                if (roInput) {
+                    if (roInput.tagName === 'SELECT') {
+                        const opt = roInput.options[roInput.selectedIndex];
+                        if (opt && opt.text) return opt.text.trim();
+                    }
+                    if (typeof roInput.value === 'string' && roInput.value.trim()) {
+                        return roInput.value.trim();
+                    }
+                }
+                const sel = doc.getElementById(`${tbl}.state`);
+                if (sel && sel.tagName === 'SELECT') {
+                    const opt = sel.options[sel.selectedIndex];
+                    if (opt && opt.text) return opt.text.trim();
+                }
+                return null;
+            }",
+            tableName);
+    }
+
+    private async Task<(string PreviousDateValue, string NewDateValue)> FillTargetDateTimeOnFormAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string dateFieldName,
+        string ticketNumber,
+        DateTime targetDateTime)
+    {
+        var (dateInput, inspection) = await PrepareAndInspectDateFieldAsync(formFrame, tableName, dateFieldName);
+
+        var preferredSnFormat = inspection.IsDateOnlyField
+            ? (inspection.UserDateFormat ?? "yyyy-MM-dd")
+            : (inspection.UserDateTimeFormat ?? "yyyy-MM-dd HH:mm:ss");
+
+        string formattedTarget;
+        if (!string.IsNullOrWhiteSpace(inspection.CurrentValue) &&
+            ServiceNowDateHelper.TryParseServiceNowDateTime(
+                inspection.CurrentValue,
+                preferredSnFormat,
+                out _,
+                out var matchedFormat))
+        {
+            formattedTarget = ServiceNowDateHelper.FormatForServiceNow(
+                inspection.IsDateOnlyField ? targetDateTime.Date : targetDateTime,
+                matchedFormat);
+        }
+        else
+        {
+            formattedTarget = ServiceNowDateHelper.FormatForServiceNow(
+                inspection.IsDateOnlyField ? targetDateTime.Date : targetDateTime,
+                preferredSnFormat);
+        }
+
+        await ApplyAndValidateDateFieldValueAsync(
+            formFrame,
+            dateInput,
+            inspection,
+            tableName,
+            dateFieldName,
+            ticketNumber,
+            formattedTarget);
+
+        return (inspection.CurrentValue, formattedTarget);
+    }
+
+    private async Task<(string PreviousDateValue, string NewDateValue, bool IsSkipped, string? SkipReason)> ExtendDateFieldOnFormAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string dateFieldName,
+        string ticketNumber,
+        int extendByDays)
+    {
+        var (dateInput, inspection) = await PrepareAndInspectDateFieldAsync(formFrame, tableName, dateFieldName);
+
+        if (string.IsNullOrWhiteSpace(inspection.CurrentValue))
+        {
+            throw new InvalidOperationException(
+                $"ฟิลด์ '{tableName}.{dateFieldName}' ของเคส {ticketNumber} ไม่มีค่าวันที่เดิมอยู่บนฟอร์ม");
+        }
+
+        var preferredSnFormat = inspection.IsDateOnlyField
+            ? inspection.UserDateFormat
+            : inspection.UserDateTimeFormat;
+
+        if (!ServiceNowDateHelper.TryParseServiceNowDateTime(
+            inspection.CurrentValue,
+            preferredSnFormat,
+            out var currentDateValue,
+            out var matchedDotNetFormat))
+        {
+            throw new InvalidOperationException(
+                $"ไม่สามารถแปลรูปแบบวันที่เดิม '{inspection.CurrentValue}' ของฟิลด์ {tableName}.{dateFieldName}");
+        }
+
+        var now = DateTime.Now;
+        var maxDueWindow = now.AddDays(_settings.AutoExtendDueSoon.DueWithinDays).AddHours(1);
+
+        if (currentDateValue > maxDueWindow)
+        {
+            return (
+                inspection.CurrentValue,
+                inspection.CurrentValue,
+                true,
+                $"ค่า {dateFieldName} ปัจจุบัน ({inspection.CurrentValue}) อยู่ห่างเกิน {_settings.AutoExtendDueSoon.DueWithinDays} วันแล้ว");
+        }
+
+        var referenceNow = inspection.IsDateOnlyField ? now.Date : now;
+        var newDateTime = ServiceNowDateHelper.CalculateExtendedDueDate(currentDateValue, extendByDays, referenceNow);
+        var formattedNewDate = ServiceNowDateHelper.FormatForServiceNow(newDateTime, matchedDotNetFormat);
+
+        await ApplyAndValidateDateFieldValueAsync(
+            formFrame,
+            dateInput,
+            inspection,
+            tableName,
+            dateFieldName,
+            ticketNumber,
+            formattedNewDate);
+
+        return (inspection.CurrentValue, formattedNewDate, false, null);
+    }
+
+    private async Task<string> FillExplicitDateFieldAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string dateFieldName,
+        string ticketNumber,
+        string explicitDateValue)
+    {
+        var (dateInput, inspection) = await PrepareAndInspectDateFieldAsync(formFrame, tableName, dateFieldName);
+        var cleanNewValue = explicitDateValue.Trim();
+
+        await ApplyAndValidateDateFieldValueAsync(
+            formFrame,
+            dateInput,
+            inspection,
+            tableName,
+            dateFieldName,
+            ticketNumber,
+            cleanNewValue);
+
+        return inspection.CurrentValue;
+    }
+
+    private async Task<(ILocator Input, DateFieldInspection Info)> PrepareAndInspectDateFieldAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string dateFieldName)
+    {
+        var selector = ServiceNowLocators.GetDateFieldInputSelector(tableName, dateFieldName);
+        var dateInput = formFrame.Locator(selector).First;
+
+        await dateInput.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Attached,
+            Timeout = _settings.ActionTimeoutMs
+        });
+
+        var json = await dateInput.EvaluateAsync<string>(
+            @"(el, fieldName) => {
+                const doc = el.ownerDocument;
+                const win = doc.defaultView;
+                let activatedTabName = null;
+
+                const tabSection = el.closest('span.tabs2_section, div.tabs2_section');
+                if (tabSection && el.offsetParent === null) {
+                    const allSections = Array.from(doc.querySelectorAll('span.tabs2_section, div.tabs2_section'));
+                    const idx = allSections.indexOf(tabSection);
+                    if (idx >= 0) {
+                        if (win?.g_tabs2Sections && typeof win.g_tabs2Sections.setActive === 'function') {
+                            win.g_tabs2Sections.setActive(idx);
+                        } else {
+                            const tabHeaders = Array.from(doc.querySelectorAll('#tabs2_section .tab_header, #tabs2_section .tabs2_tab, #tabs2_section [role=""tab""]'));
+                            if (tabHeaders[idx]) {
+                                tabHeaders[idx].click();
+                            }
+                        }
+                        const captions = Array.from(doc.querySelectorAll('#tabs2_section .tab_caption_text'));
+                        activatedTabName = captions[idx]?.textContent?.trim() || `Tab#${idx + 1}`;
+                    }
+                }
+
+                const collapsedContent = el.closest('.section-content');
+                if (collapsedContent && win.getComputedStyle(collapsedContent).display === 'none') {
+                    const sectionRoot = collapsedContent.closest('.section_header_content_no_scroll, .form_body, div[id^=""section.""]');
+                    const toggleBtn = sectionRoot?.querySelector('button.section_toggle, .section_view');
+                    if (toggleBtn) {
+                        toggleBtn.click();
+                    }
+                }
+
+                const isVisible = el.offsetParent !== null && win.getComputedStyle(el).visibility !== 'hidden';
+                if (isVisible) {
+                    el.scrollIntoView({ block: 'center' });
+                }
+
+                let hiddenParentDesc = null;
+                if (!isVisible) {
+                    let cur = el;
+                    while (cur && cur !== doc.body) {
+                        const style = win.getComputedStyle(cur);
+                        if (style.display === 'none' || style.visibility === 'hidden') {
+                            hiddenParentDesc = `${cur.tagName.toLowerCase()}${cur.id ? '#' + cur.id : ''}${cur.className ? '.' + String(cur.className).trim().replace(/\s+/g, '.') : ''}`;
+                            break;
+                        }
+                        cur = cur.parentElement;
+                    }
+                }
+
+                const currentVal = (el.value || '').trim();
+                const dataType = (el.getAttribute('data-type') || '').toLowerCase();
+                const isDateOnlyField =
+                    dataType === 'glide_element_date' ||
+                    (Boolean(currentVal) && !currentVal.includes(':'));
+
+                const hasGForm = Boolean(win?.g_form && typeof win.g_form.setValue === 'function');
+                const gFormDisabled = Boolean(
+                    win?.g_form &&
+                    typeof win.g_form.isDisabled === 'function' &&
+                    win.g_form.isDisabled(fieldName));
+
+                return JSON.stringify({
+                    IsVisible: isVisible,
+                    CurrentValue: currentVal,
+                    IsReadOnlyAttr: Boolean(el.readOnly || el.disabled || el.getAttribute('readonly') === 'readonly'),
+                    HasGForm: hasGForm,
+                    GFormDisabled: gFormDisabled,
+                    IsDateOnlyField: isDateOnlyField,
+                    UserDateTimeFormat: win?.g_user_date_time_format || null,
+                    UserDateFormat: win?.g_user_date_format || null,
+                    ActivatedTabName: activatedTabName,
+                    HiddenParentDesc: hiddenParentDesc
+                });
+            }",
+            dateFieldName);
+
+        var inspection = JsonSerializer.Deserialize<DateFieldInspection>(json)
+            ?? throw new InvalidOperationException($"ไม่สามารถอ่านข้อมูลฟิลด์ {tableName}.{dateFieldName} ได้");
+
+        if (!string.IsNullOrWhiteSpace(inspection.ActivatedTabName))
+        {
+            Console.WriteLine($"[STEP]   สลับเปิดแท็บ '{inspection.ActivatedTabName}' เพื่อเข้าถึงฟิลด์ {tableName}.{dateFieldName}");
+        }
+
+        return (dateInput, inspection);
+    }
+
+    private async Task ApplyAndValidateDateFieldValueAsync(
+        IFrameLocator formFrame,
+        ILocator dateInput,
+        DateFieldInspection inspection,
+        string tableName,
+        string dateFieldName,
+        string ticketNumber,
+        string newDateValue)
+    {
+        if (inspection.IsReadOnlyAttr)
+        {
+            throw new InvalidOperationException(
+                $"ฟิลด์ '{tableName}.{dateFieldName}' ของเคส {ticketNumber} ถูกล็อกเป็น Read-only บนหน้าฟอร์ม ไม่สามารถแก้ไขได้");
+        }
+
+        var oldDisplay = string.IsNullOrEmpty(inspection.CurrentValue) ? "(ว่าง)" : inspection.CurrentValue;
+        Console.WriteLine($"[STEP]   ตั้งค่า {tableName}.{dateFieldName}: '{oldDisplay}' -> '{newDateValue}'");
+
+        if (inspection.IsVisible)
+        {
+            await dateInput.FillAsync(newDateValue, new LocatorFillOptions
+            {
+                Timeout = _settings.ActionTimeoutMs
+            });
+            await dateInput.DispatchEventAsync("change");
+            await dateInput.BlurAsync();
+        }
+        else if (inspection.HasGForm)
+        {
+            Console.WriteLine(
+                $"[INFO]   ฟิลด์ {tableName}.{dateFieldName} ถูกซ่อนบน UI ({inspection.HiddenParentDesc ?? "UI Policy"}) -> อัปเดตผ่าน g_form.setValue('{dateFieldName}', ...)");
+
+            var updatedViaGForm = await dateInput.EvaluateAsync<string>(
+                @"(el, args) => {
+                    const win = el.ownerDocument.defaultView;
+                    win.g_form.setValue(args.field, args.val);
+                    return (el.value || '').trim();
+                }",
+                new { field = dateFieldName, val = newDateValue });
+
+            if (!string.Equals(updatedViaGForm, newDateValue, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"สั่ง g_form.setValue('{dateFieldName}', '{newDateValue}') แล้วแต่ค่าในฟิลด์ยังคงเป็น '{updatedViaGForm}'");
+            }
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"ฟิลด์ {tableName}.{dateFieldName} ถูกซ่อนอยู่ ({inspection.HiddenParentDesc}) และไม่พบตัวแปร g_form บนหน้าฟอร์ม");
+        }
+
+        var fieldError = formFrame.Locator(".fieldmsg.notification-error").First;
+        if (await fieldError.IsVisibleAsync())
+        {
+            var errText = (await fieldError.InnerTextAsync()).Trim();
+            throw new InvalidOperationException(
+                $"รูปแบบวันที่ใน {tableName}.{dateFieldName} ('{newDateValue}') ไม่ถูกต้องตามตั้งค่าผู้ใช้ใน ServiceNow: {errText}");
+        }
+    }
+
+    private async Task<(ILocator? CustomSubmitButton, string? ButtonLabel)> ApplyStateOrResolveActionButtonAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string ticketNumber,
+        string? previousState,
+        string targetState)
+    {
+        var candidateButtonTexts = new List<string> { targetState };
+        foreach (var candidate in _settings.AutoStartAssignedTasks.StartWorkActionButtonTexts)
+        {
+            if (!candidateButtonTexts.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            {
+                candidateButtonTexts.Add(candidate);
+            }
+        }
+
+        var planJson = await formFrame.Locator("body").EvaluateAsync<string>(
+            @"(bodyEl, args) => {
+                const { tbl, target, buttonCandidates } = args;
+                const doc = bodyEl.ownerDocument;
+                const win = doc.defaultView;
+                const normalizedTarget = target.trim().toLowerCase();
+
+                const selectEl = doc.getElementById(`${tbl}.state`);
+                let matchedOptionValue = null;
+                let availableOptions = [];
+                let selectEditableAndVisible = false;
+
+                if (selectEl && selectEl.tagName === 'SELECT') {
+                    const opts = Array.from(selectEl.options);
+                    availableOptions = opts.map(o => `${o.text.trim()} (value=${o.value})`).filter(Boolean);
+                    const byLabel = opts.find(o =>
+                        o.label.trim().toLowerCase() === normalizedTarget ||
+                        o.text.trim().toLowerCase() === normalizedTarget);
+                    const byVal = opts.find(o => o.value.trim().toLowerCase() === normalizedTarget);
+                    matchedOptionValue = (byLabel || byVal)?.value ?? null;
+
+                    const isVisible = selectEl.offsetParent !== null && win.getComputedStyle(selectEl).visibility !== 'hidden';
+                    const isDisabled = selectEl.disabled || selectEl.getAttribute('readonly') === 'readonly';
+                    selectEditableAndVisible = isVisible && !isDisabled;
+                }
+
+                if (selectEditableAndVisible && matchedOptionValue !== null) {
+                    return JSON.stringify({
+                        Mode: 'SelectDropdown',
+                        MatchedOptionValue: matchedOptionValue,
+                        ActionButtonSelector: null,
+                        ActionButtonLabel: null,
+                        AvailableOptions: availableOptions,
+                        VisibleHeaderButtons: []
+                    });
+                }
+
+                const buttons = Array.from(doc.querySelectorAll('button.form_action_button, button.action_context, .navbar_ui_actions button'));
+                const visibleButtons = buttons.filter(b =>
+                    b.offsetParent !== null &&
+                    !b.disabled &&
+                    win.getComputedStyle(b).visibility !== 'hidden');
+
+                const visibleHeaderLabels = [...new Set(
+                    visibleButtons.map(b => (b.textContent || '').trim()).filter(Boolean)
+                )];
+
+                for (const candidate of buttonCandidates) {
+                    const normCandidate = candidate.trim().toLowerCase();
+                    const foundBtn = visibleButtons.find(b => (b.textContent || '').trim().toLowerCase() === normCandidate);
+                    if (foundBtn) {
+                        let selector = null;
+                        if (foundBtn.id) {
+                            selector = `button[id='${foundBtn.id.replace(/'/g, ""\\'"")}']`;
+                        } else {
+                            foundBtn.setAttribute('data-pw-target-action', 'true');
+                            selector = ""button[data-pw-target-action='true']"";
+                        }
+                        return JSON.stringify({
+                            Mode: 'UiActionButton',
+                            MatchedOptionValue: null,
+                            ActionButtonSelector: selector,
+                            ActionButtonLabel: (foundBtn.textContent || '').trim(),
+                            AvailableOptions: availableOptions,
+                            VisibleHeaderButtons: visibleHeaderLabels
+                        });
+                    }
+                }
+
+                if (matchedOptionValue !== null && win?.g_form && typeof win.g_form.setValue === 'function') {
+                    return JSON.stringify({
+                        Mode: 'GFormSetValue',
+                        MatchedOptionValue: matchedOptionValue,
+                        ActionButtonSelector: null,
+                        ActionButtonLabel: null,
+                        AvailableOptions: availableOptions,
+                        VisibleHeaderButtons: visibleHeaderLabels
+                    });
+                }
+
+                return JSON.stringify({
+                    Mode: 'Unsupported',
+                    MatchedOptionValue: null,
+                    ActionButtonSelector: null,
+                    ActionButtonLabel: null,
+                    AvailableOptions: availableOptions,
+                    VisibleHeaderButtons: visibleHeaderLabels
+                });
+            }",
+            new
+            {
+                tbl = tableName,
+                target = targetState,
+                buttonCandidates = candidateButtonTexts
+            });
+
+        var plan = JsonSerializer.Deserialize<StateTransitionPlan>(planJson)
+            ?? throw new InvalidOperationException($"ไม่สามารถตรวจสอบวิธีเปลี่ยน State ของเคส {ticketNumber} ได้");
+
+        switch (plan.Mode)
+        {
+            case "SelectDropdown":
+            {
+                var stateDropdown = formFrame.Locator(ServiceNowLocators.GetStateDropdownSelector(tableName)).First;
+                Console.WriteLine(
+                    $"[STEP]   เปลี่ยน {tableName}.state: '{previousState ?? "-"}' -> '{targetState}' (value={plan.MatchedOptionValue})");
+                await stateDropdown.SelectOptionAsync(
+                    new SelectOptionValue { Value = plan.MatchedOptionValue! },
+                    new LocatorSelectOptionOptions { Timeout = _settings.ActionTimeoutMs });
+                return (null, null);
+            }
+
+            case "UiActionButton":
+            {
+                Console.WriteLine(
+                    $"[STEP]   ฟิลด์ State เป็น Read-only -> ใช้ปุ่ม UI Action '{plan.ActionButtonLabel}' เพื่อเปลี่ยนสถานะเป็น '{targetState}'");
+                var actionBtn = formFrame.Locator(plan.ActionButtonSelector!).First;
+                return (actionBtn, plan.ActionButtonLabel);
+            }
+
+            case "GFormSetValue":
+            {
+                Console.WriteLine(
+                    $"[STEP]   ตั้งค่า {tableName}.state: '{previousState ?? "-"}' -> '{targetState}' ผ่าน g_form.setValue('state', '{plan.MatchedOptionValue}')");
+                await formFrame.Locator("body").EvaluateAsync(
+                    @"(bodyEl, val) => {
+                        bodyEl.ownerDocument.defaultView.g_form.setValue('state', val);
+                    }",
+                    plan.MatchedOptionValue!);
+                return (null, null);
+            }
+
+            default:
+                throw new InvalidOperationException(
+                    $"ไม่สามารถเปลี่ยน State ของเคส {ticketNumber} เป็น '{targetState}' ได้ (ฟิลด์ State เป็น Read-only และไม่พบปุ่ม UI Action ที่ตรงกัน | ปุ่มที่พบบนหน้าฟอร์ม: [{string.Join(", ", plan.VisibleHeaderButtons)}])");
+        }
+    }
+
+    private async Task VerifyAndEnsurePersistedAsync(
+        IPage page,
+        string targetUrl,
+        string tableName,
+        string dateFieldName,
+        string ticketNumber,
+        string? expectedState,
+        string? expectedDateValue)
+    {
+        var formFrame = await NavigateToTicketFormAsync(page, targetUrl);
+        await VerifyTicketRecordLoadedAsync(formFrame, ticketNumber, tableName);
+
+        if (!string.IsNullOrWhiteSpace(expectedState))
+        {
+            var actualState = await ReadCurrentStateDisplayAsync(formFrame, tableName);
+            if (!string.Equals(actualState?.Trim(), expectedState.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"บันทึกแล้วแต่สถานะ {tableName}.state ในระบบยังเป็น '{actualState ?? "(ว่าง)"}' (ไม่เปลี่ยนเป็น '{expectedState}')");
+            }
+            Console.WriteLine($"[VERIFY] ยืนยันค่า {tableName}.state เปลี่ยนเป็น '{actualState}' เรียบร้อยแล้ว");
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedDateValue))
+        {
+            var dateInput = formFrame.Locator(ServiceNowLocators.GetDateFieldInputSelector(tableName, dateFieldName)).First;
+            await dateInput.WaitForAsync(new LocatorWaitForOptions
+            {
+                State = WaitForSelectorState.Attached,
+                Timeout = _settings.ActionTimeoutMs
+            });
+
+            var persistedValue = (await dateInput.InputValueAsync()).Trim();
+
+            if (!string.Equals(persistedValue, expectedDateValue, StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine(
+                    $"[INFO]   หลังเปลี่ยนสถานะ ค่า {tableName}.{dateFieldName} ยังเป็น '{persistedValue}' -> กำลังบันทึกค่า '{expectedDateValue}' ซ้ำด้วยปุ่ม Update...");
+
+                var (reInput, reInspection) = await PrepareAndInspectDateFieldAsync(formFrame, tableName, dateFieldName);
+                await ApplyAndValidateDateFieldValueAsync(
+                    formFrame,
+                    reInput,
+                    reInspection,
+                    tableName,
+                    dateFieldName,
+                    ticketNumber,
+                    expectedDateValue);
+
+                var updateBtn = formFrame.Locator(ServiceNowLocators.UpdateButtonSelector).First;
+                await ClickActionButtonAndVerifySuccessAsync(page, formFrame, updateBtn, "Update", ticketNumber);
+
+                formFrame = await NavigateToTicketFormAsync(page, targetUrl);
+                dateInput = formFrame.Locator(ServiceNowLocators.GetDateFieldInputSelector(tableName, dateFieldName)).First;
+                await dateInput.WaitForAsync(new LocatorWaitForOptions
+                {
+                    State = WaitForSelectorState.Attached,
+                    Timeout = _settings.ActionTimeoutMs
+                });
+                persistedValue = (await dateInput.InputValueAsync()).Trim();
+
+                if (!string.Equals(persistedValue, expectedDateValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"บันทึกฟอร์มแล้วแต่ค่า {tableName}.{dateFieldName} ในระบบยังเป็น '{persistedValue}' (ไม่เปลี่ยนเป็น '{expectedDateValue}')");
+                }
+            }
+
+            Console.WriteLine($"[VERIFY] ยืนยันค่า {tableName}.{dateFieldName} ในระบบเป็น '{persistedValue}' เรียบร้อยแล้ว");
+        }
+    }
+
+    private async Task FillWorkNotesAsync(IFrameLocator formFrame, string tableName, string workNotes)
+    {
+        var splitSelector = ServiceNowLocators.GetWorkNotesTextareaSelector(tableName);
+        var anyJournalSelector = $"{splitSelector}, {ServiceNowLocators.CombinedJournalTextareaSelector}";
+
+        var anyJournalLocator = formFrame.Locator(anyJournalSelector).First;
+        await anyJournalLocator.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Visible,
+            Timeout = _settings.ActionTimeoutMs
+        });
+
+        var splitWorkNotes = formFrame.Locator(splitSelector).First;
+        if (await splitWorkNotes.IsVisibleAsync())
+        {
+            Console.WriteLine("[STEP]   กรอกข้อความลงช่อง Work notes");
+            await splitWorkNotes.FillAsync(workNotes, new LocatorFillOptions
+            {
+                Timeout = _settings.ActionTimeoutMs
+            });
+            return;
+        }
+
+        var workNotesCheckbox = formFrame.Locator(ServiceNowLocators.CombinedWorkNotesCheckboxSelector).First;
+        if (await workNotesCheckbox.CountAsync() > 0 && !await workNotesCheckbox.IsCheckedAsync())
+        {
+            await workNotesCheckbox.CheckAsync(new LocatorCheckOptions
+            {
+                Force = true,
+                Timeout = _settings.ActionTimeoutMs
+            });
+        }
+
+        var combinedTextarea = formFrame.Locator(ServiceNowLocators.CombinedJournalTextareaSelector).First;
+        Console.WriteLine("[STEP]   กรอกข้อความลงช่อง Work notes (โหมด Combined Activity Stream)");
+        await combinedTextarea.FillAsync(workNotes, new LocatorFillOptions
+        {
+            Timeout = _settings.ActionTimeoutMs
+        });
+    }
+
+    private async Task ClickActionButtonAndVerifySuccessAsync(
+        IPage page,
+        IFrameLocator formFrame,
+        ILocator actionButton,
+        string buttonLabel,
+        string ticketNumber)
+    {
+        await actionButton.WaitForAsync(new LocatorWaitForOptions
+        {
+            State = WaitForSelectorState.Visible,
+            Timeout = _settings.ActionTimeoutMs
+        });
+
+        var errorBanner = formFrame.Locator(ServiceNowLocators.FormErrorBannerSelector);
+
+        var gsftFrame = page.Frames.FirstOrDefault(f =>
+            string.Equals(f.Name, "gsft_main", StringComparison.OrdinalIgnoreCase));
+        var frameNavigatedTcs = new TaskCompletionSource<IFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnFrameNavigated(object? sender, IFrame frame)
+        {
+            if (ReferenceEquals(frame, gsftFrame) ||
+                string.Equals(frame.Name, "gsft_main", StringComparison.OrdinalIgnoreCase))
+            {
+                frameNavigatedTcs.TrySetResult(frame);
+            }
+        }
+
+        page.FrameNavigated += OnFrameNavigated;
+
+        try
+        {
+            Console.WriteLine($"[STEP]   กดปุ่ม '{buttonLabel}' และรอผลการบันทึก...");
+            await actionButton.ClickAsync(new LocatorClickOptions
+            {
+                Timeout = _settings.ActionTimeoutMs
+            });
+
+            var errorBannerVisibleTask = errorBanner.First.WaitForAsync(new LocatorWaitForOptions
+            {
+                State = WaitForSelectorState.Visible,
+                Timeout = _settings.ActionTimeoutMs
+            });
+            _ = errorBannerVisibleTask.ContinueWith(
+                static t => _ = t.Exception,
+                TaskContinuationOptions.OnlyOnFaulted);
+
+            var completedTask = await Task
+                .WhenAny(frameNavigatedTcs.Task, errorBannerVisibleTask)
+                .WaitAsync(TimeSpan.FromMilliseconds(_settings.ActionTimeoutMs));
+
+            if (completedTask == errorBannerVisibleTask && errorBannerVisibleTask.IsCompletedSuccessfully)
+            {
+                var clientError = await TryReadErrorBannerTextAsync(formFrame);
+                throw new InvalidOperationException(
+                    $"ไม่สามารถบันทึกเคส {ticketNumber} ได้เนื่องจากพบ Error: {clientError}");
+            }
+
+            var navigatedFrame = await frameNavigatedTcs.Task;
+            await navigatedFrame.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new FrameWaitForLoadStateOptions
+            {
+                Timeout = _settings.ActionTimeoutMs
+            });
+            await navigatedFrame.WaitForLoadStateAsync(LoadState.Load, new FrameWaitForLoadStateOptions
+            {
+                Timeout = _settings.ActionTimeoutMs
+            });
+
+            if (await errorBanner.First.IsVisibleAsync())
+            {
+                var serverError = await TryReadErrorBannerTextAsync(formFrame);
+                throw new InvalidOperationException(
+                    $"การบันทึกเคส {ticketNumber} ถูกปฏิเสธจากฝั่งเซิร์ฟเวอร์: {serverError}");
+            }
+        }
+        finally
+        {
+            page.FrameNavigated -= OnFrameNavigated;
+        }
+    }
+
+    private static string BuildUpdatedFieldsSummary(
+        TicketUpdateItem item,
+        string dateFieldName,
+        string? previousState,
+        string? previousDateValue,
+        string? appliedDateValue)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(item.TargetState))
+        {
+            parts.Add(string.IsNullOrWhiteSpace(previousState)
+                ? $"State='{item.TargetState.Trim()}'"
+                : $"State='{previousState}' -> '{item.TargetState.Trim()}'");
+        }
+        if (!string.IsNullOrWhiteSpace(appliedDateValue))
+        {
+            parts.Add(string.IsNullOrWhiteSpace(previousDateValue)
+                ? $"{dateFieldName}='{appliedDateValue}'"
+                : $"{dateFieldName}='{previousDateValue}' -> '{appliedDateValue}'");
+        }
+        if (!string.IsNullOrWhiteSpace(item.WorkNotes))
+        {
+            parts.Add("WorkNotes");
+        }
+        return string.Join(", ", parts);
+    }
+
+    private static async Task<string> TryReadErrorBannerTextAsync(IFrameLocator formFrame)
+    {
+        try
+        {
+            var banners = formFrame.Locator(ServiceNowLocators.FormErrorBannerSelector);
+            var count = await banners.CountAsync();
+            if (count == 0)
+            {
+                return string.Empty;
+            }
+
+            var messages = new List<string>();
+            for (var i = 0; i < count; i++)
+            {
+                var item = banners.Nth(i);
+                if (await item.IsVisibleAsync())
+                {
+                    var text = (await item.InnerTextAsync()).Trim();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        messages.Add(text.ReplaceLineEndings(" "));
+                    }
+                }
+            }
+
+            return string.Join(" | ", messages);
+        }
+        catch
+        {
+            return "ตรวจพบแถบแจ้งเตือนข้อผิดพลาดบนหน้าฟอร์ม";
+        }
+    }
+
+    private async Task<string?> CaptureErrorScreenshotAsync(IPage page, string ticketNumber)
+    {
+        try
+        {
+            var fullLogDir = Path.GetFullPath(_settings.LogDirectory);
+            Directory.CreateDirectory(fullLogDir);
+
+            var safeTicket = string.Concat(
+                ticketNumber.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
+            var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+            var fileName = $"error_{safeTicket}_{timestamp}.png";
+            var fullPath = Path.Combine(fullLogDir, fileName);
+
+            await page.ScreenshotAsync(new PageScreenshotOptions
+            {
+                Path = fullPath,
+                FullPage = true
+            });
+
+            return fullPath;
+        }
+        catch (Exception screenshotEx)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkYellow;
+            Console.WriteLine($"[WARN] ไม่สามารถบันทึก Screenshot ได้: {screenshotEx.Message}");
+            Console.ResetColor();
+            return null;
+        }
+    }
+}

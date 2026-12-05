@@ -1,0 +1,215 @@
+# ServiceNow Task Auto-Updater (.NET 10 + Playwright)
+
+เครื่องมืออัตโนมัติ (Browser Automation) พัฒนาด้วย **C# (.NET 10)** และ **Microsoft.Playwright** สำหรับรับงานและบริหารจัดการวันครบกำหนด (`due_date` / `u_estimated_delivery`) ของเคสใน **ServiceNow (Next Experience UI)** แบบอัตโนมัติ โดยรองรับการจำ Session SSO / Microsoft Entra ID (MFA) และการรันเบื้องหลังแบบไม่รบกวนหน้าจอ
+
+---
+
+## ความสามารถหลัก (Features)
+
+- **Persistent SSO Session:** เก็บ Cookies / Token การล็อกอินไว้ในโฟลเดอร์ `./playwright-profile` ล็อกอิน MFA ด้วยมือเพียงครั้งแรก รอบถัดไปทำงานต่อได้ทันที
+- **Smart Silent SSO & Headless Fallback:**
+  - รองรับโหมดซ่อนหน้าต่าง (`--headless` ความละเอียดเสมือน `1920x1080`)
+  - รอจังหวะ **Silent Token Refresh** (`login.microsoftonline.com` -> `service-now.com`) ให้อัตโนมัติโดยไม่เด้งหน้าต่างกวนใจ
+  - สลับเปิดหน้าต่าง Chrome จริงขึ้นมาเฉพาะเมื่อ Session หมดอายุจริงและต้องกดยืนยัน MFA ใหม่เท่านั้น
+- **Next Experience UI Ready:** รองรับโครงสร้าง **Shadow DOM** และ `iframe#gsft_main` ของ ServiceNow รวมถึงการเปิดแท็บซ่อน (`tabs2_section`) การเปลี่ยนสถานะผ่านปุ่ม Header UI Action และการอัปเดตฟิลด์ซ่อนผ่าน `g_form`
+- **Post-Update Verification (`[VERIFY]`):** เปิดตรวจสอบค่าจริงหลังบันทึกทุกครั้ง เพื่อยืนยันว่าทั้ง `State` และฟิลด์วันที่ถูกบันทึกลงฐานข้อมูลของ ServiceNow สำเร็จจริง
+- **Full Audit Logs & Error Screenshots:** บันทึก Log ทุกบรรทัดลง `./logs/run_yyyyMMdd.log`, สรุปผลเป็น JSON `./logs/summary_*.json` และแคปภาพหน้าจออัตโนมัติ `./logs/error_{ticket}_{timestamp}.png` เมื่อเกิดข้อผิดพลาด
+
+---
+
+## ลำดับการทำงานอัตโนมัติ (Automated Jobs)
+
+เมื่อสั่งรันในโหมดเริ่มต้น (`ExecutionMode = "AutomatedJobs"`) ระบบจะทำงานตามลำดับดังนี้:
+
+### Job 1 (ดำเนินการก่อน): รับงานอัตโนมัติ (`Assigned` -> `Work In Progress`)
+- ค้นหาเคสที่ **`Active = true`** และ **`Assigned to = Me`** (อ้างอิงตามบัญชีที่ล็อกอินใน Browser) ซึ่งมีสถานะ **`Assigned`**
+- เปลี่ยนสถานะเป็น **`Work In Progress`**
+- ตั้งค่าวันส่งมอบเป็น **วันศุกร์ที่ 2 ที่จะถึงนับจากวันปัจจุบัน เวลา `17:00:00`**:
+  - ตาราง `incident_task` -> อัปเดตฟิลด์ `due_date`
+  - ตาราง `sc_task` -> อัปเดตฟิลด์ `u_estimated_delivery`
+
+### Job 2 (ดำเนินการถัดมา): ขยายเวลาเคสใกล้ครบกำหนด (`+7 วัน`)
+- ค้นหาเคสที่ **`Active = true`** และ **`Assigned to = Me`** ที่ยังไม่เลยกำหนด แต่จะครบกำหนดภายใน **3 วันข้างหน้า**
+- บวกวันเพิ่มออกไปอีก **`+7 วัน` (1 สัปดาห์)** ตามรูปแบบวันที่ของโปรไฟล์ผู้ใช้โดยไม่บวกซ้ำซ้อนในรอบรันถัดไป:
+  - ตาราง `incident_task` -> ขยายเวลาฟิลด์ `due_date`
+  - ตาราง `sc_task` -> ขยายเวลาฟิลด์ `u_estimated_delivery`
+
+---
+
+## ความต้องการของระบบ (Prerequisites)
+
+- **Windows 10 / 11**
+- **[.NET 10 SDK](https://dotnet.microsoft.com/download)**
+- **Google Chrome** หรือ **Microsoft Edge** ที่ติดตั้งในเครื่อง (หรือใช้ Chromium ของ Playwright)
+
+---
+
+## การติดตั้งครั้งแรก (Initial Setup)
+
+1. Clone โปรเจกต์และสั่ง Build:
+   ```powershell
+   dotnet restore
+   dotnet build
+   ```
+   *(ทางเลือก: หากไม่ได้ใช้ Chrome/Edge ในเครื่องและต้องการใช้ Bundled Chromium ของ Playwright ให้ตั้ง `"BrowserChannel": ""` ใน `appsettings.json` แล้วรัน `powershell -ExecutionPolicy Bypass -File .\bin\Debug\net10.0\playwright.ps1 install chromium`)*
+
+2. ตรวจสอบไฟล์ตั้งค่า `appsettings.json`:
+   ```json
+   {
+     "ServiceNowBaseUrl": "https://scg.service-now.com",
+     "ExecutionMode": "AutomatedJobs",
+     "TaskTableTargets": [
+       {
+         "Enabled": true,
+         "TableName": "incident_task",
+         "DateFieldName": "due_date"
+       },
+       {
+         "Enabled": true,
+         "TableName": "sc_task",
+         "DateFieldName": "u_estimated_delivery"
+       }
+     ],
+     "AutoStartAssignedTasks": {
+       "Enabled": true,
+       "SourceState": "Assigned",
+       "TargetState": "Work In Progress",
+       "UpcomingFridayOccurrence": 2,
+       "DefaultDueTime": "17:00:00"
+     },
+     "AutoExtendDueSoon": {
+       "Enabled": true,
+       "DueWithinDays": 3,
+       "IncludeOverdue": false,
+       "ExtendByDays": 7,
+       "RequireConfirmation": false
+     },
+     "BrowserChannel": "chrome",
+     "Headless": false
+   }
+   ```
+
+3. **รันครั้งแรกเพื่อบันทึก Session SSO / MFA:**
+   ```powershell
+   dotnet run
+   ```
+   หน้าต่าง Google Chrome จะเปิดขึ้นมา ให้ล็อกอินและยืนยัน MFA จนเข้าสู่หน้าหลักของ ServiceNow ระบบจะจดจำ Session เก็บไว้ใน `./playwright-profile` และเริ่มอัปเดตเคสต่อให้อัตโนมัติ
+
+---
+
+## วิธีสั่งรันใช้งาน (CLI Commands)
+
+### 1. โหมดอัตโนมัติ (Job 1 + Job 2)
+```powershell
+# รันปกติแบบแสดงหน้าต่าง Chrome
+dotnet run
+
+# รันแบบซ่อนหน้าต่าง Chrome (Headless) แต่ยังดู Log สดใน Terminal ได้
+dotnet run -- --headless
+
+# รันแยกโปรเซสเบื้องหลังแบบเงียบสนิท 100% (ซ่อนทั้ง Console และ Chrome)
+powershell -ExecutionPolicy Bypass -File .\run-background.ps1 -Detach
+```
+
+### 2. เลือกรันเฉพาะ Job หรือเฉพาะตาราง
+```powershell
+# รันเฉพาะตาราง sc_task อย่างเดียว (ทั้ง Job 1 และ Job 2)
+dotnet run -- --table sc_task
+
+# รันเฉพาะตาราง incident_task อย่างเดียว
+dotnet run -- --table incident_task
+
+# รันเฉพาะ Job 1 (Assigned -> Work In Progress + วันศุกร์ที่ 2)
+dotnet run -- --job1
+
+# รันเฉพาะ Job 2 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
+dotnet run -- --job2
+
+# ผสมตัวกรอง เช่น รันเฉพาะ Job 1 ของ sc_task แบบซ่อนหน้าต่าง
+dotnet run -- --headless --job1 --table sc_task
+```
+
+### 3. โหมดระบุรายการเคสเองจากไฟล์ (`tickets.json` / `tickets.csv`)
+```powershell
+dotnet run -- .\tickets.json
+dotnet run -- .\tickets.csv
+```
+
+ตัวอย่างรูปแบบไฟล์ `tickets.json`:
+```json
+[
+  {
+    "TicketNumber": "ITASK0789725",
+    "DueDate": "2026-12-18 17:00:00",
+    "TargetState": "Work In Progress",
+    "WorkNotes": "รับเรื่องและกำลังดำเนินการตรวจสอบ"
+  }
+]
+```
+
+---
+
+## การตั้งเวลาทำงานอัตโนมัติ (Windows Task Scheduler)
+
+สามารถตั้งให้ Windows รันงานเบื้องหลังให้อัตโนมัติ เช่น ทุกวัน **จันทร์–ศุกร์ เวลา 09:00 น.** ด้วยคำสั่ง PowerShell นี้ (แก้ไขพาธโฟลเดอร์ให้ตรงกับเครื่องของคุณ):
+
+```powershell
+$projectDir = "C:\work\workspace\Service-Auto-Update"
+$scriptPath = Join-Path $projectDir "run-background.ps1"
+
+$action = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`"" `
+    -WorkingDirectory $projectDir
+
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At 9:00AM
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+
+Register-ScheduledTask `
+    -TaskName "ServiceNow-TaskAutoUpdater" `
+    -Action $action `
+    -Trigger $trigger `
+    -Settings $settings `
+    -Description "Auto update ServiceNow incident_task & sc_task"
+```
+
+หากต้องการลบ Scheduled Task ในภายหลัง:
+```powershell
+Unregister-ScheduledTask -TaskName "ServiceNow-TaskAutoUpdater" -Confirm:$false
+```
+
+---
+
+## โครงสร้างโปรเจกต์และการตรวจสอบ Log
+
+```text
+├── Program.cs                              # จุดเริ่มต้นโปรแกรม จัดลำดับ Job 1 -> Job 2 และ CLI Options
+├── appsettings.json                        # ไฟล์ตั้งค่าระบบ ตารางเป้าหมาย และเงื่อนไขวันเวลา
+├── run-background.ps1                      # สคริปต์สำหรับสั่งรันเบื้องหลัง / ผูกกับ Task Scheduler
+├── tickets.json / tickets.csv              # ไฟล์ข้อมูลตัวอย่างสำหรับโหมดระบุเลขเคสเอง
+├── Models/
+│   ├── AppSettings.cs                      # โครงสร้างข้อมูล Configuration
+│   └── TicketModels.cs                     # โมเดลรับส่งข้อมูลเคสและผลลัพธ์
+├── Helpers/
+│   ├── ServiceNowLocators.cs               # รวม CSS Selectors ทั้งหมดของหน้าเว็บ ServiceNow ไว้จุดเดียว
+│   ├── ServiceNowRouteHelper.cs            # สร้าง URL ตรงและ Encoded Query (sysparm_query)
+│   ├── ServiceNowDateHelper.cs             # แปลง Format วันที่และคำนวณวันศุกร์ที่ N / บวกวันเพิ่ม
+│   ├── TicketInputLoader.cs                # ตัวอ่านไฟล์ JSON และ CSV
+│   └── DualConsoleFileWriter.cs            # บันทึกข้อความออกทั้งหน้าจอ Console และไฟล์ Log พร้อมกัน
+└── Services/
+    ├── PlaywrightBrowserManager.cs         # จัดการ Persistent Browser Context และโหมด Headless/Visible
+    ├── ServiceNowAuthService.cs            # ตรวจจับ Silent SSO Refresh และการรอ Login/MFA
+    ├── ServiceNowTicketDiscoveryService.cs # กวาดรายการเคสจากหน้าตาราง List (รองรับหลายหน้า)
+    └── ServiceNowTicketUpdater.cs          # อัปเดตฟิลด์บนฟอร์ม กดปุ่ม UI Action และ Verify ค่าหลังบันทึก
+```
+
+### ตำแหน่งไฟล์ผลลัพธ์ในโฟลเดอร์ `./logs/`
+- `run_yyyyMMdd.log` — บันทึกการทำงานรายบรรทัดทั้งหมดของวันนั้น (ใช้ดูย้อนหลังเมื่อรันเบื้องหลัง)
+- `summary_yyyyMMdd_HHmmss.json` — รายงานสรุปผลการอัปเดตรายเคส (ค่าเก่า -> ค่าใหม่ และสถานะความสำเร็จ)
+- `error_{TicketNumber}_{Timestamp}.png` — ภาพแคปหน้าจอเต็มใบ ณ จุดที่เกิดปัญหา
+
+---
+
+## ข้อควรระวังด้านความปลอดภัย (Security Note)
+
+โฟลเดอร์ `playwright-profile/` (เก็บ Cookies/Session การล็อกอิน SSO ของคุณ) และ `logs/` ถูกกำหนดให้อยู่ใน `.gitignore` แล้ว **ห้ามลบออกจาก `.gitignore` หรือนำโฟลเดอร์ `playwright-profile/` ขึ้นระบบ Git สาธารณะโดยเด็ดขาด**

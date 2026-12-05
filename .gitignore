@@ -1,0 +1,36 @@
+# .NET Build & Publish outputs
+[Bb]in/
+[Oo]bj/
+[Pp]ublish/
+out/
+*.dll
+*.exe
+*.pdb
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Playwright session profile, traces & logs (สำคัญ: ห้ามนำขึ้น Git)
+playwright-profile/
+.playwright/
+test-results/
+playwright-report/
+logs/
+*.log
+
+# Local config overrides (เผื่อแยกไฟล์ตั้งค่าเฉพาะเครื่อง)
+appsettings.Local.json
+appsettings.Development.json
+.env
+
+# IDEs & Editors (Visual Studio, VS Code, Rider)
+.vs/
+.vscode/
+.idea/
+
+# OS generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
