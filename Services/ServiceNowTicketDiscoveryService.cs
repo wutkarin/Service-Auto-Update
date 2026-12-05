@@ -6,8 +6,11 @@ using ServiceNowAutoUpdater.Models;
 namespace ServiceNowAutoUpdater.Services;
 
 /// <summary>
-/// บริการค้นหาและดึงรายการเคสจากหน้า List ของ ServiceNow สำหรับแต่ละตาราง (เช่น incident_task และ sc_task)
-/// รองรับทั้ง Job 1 (State = Assigned) และ Job 2 (ใกล้ครบกำหนดตามฟิลด์วันที่ของตารางนั้น เช่น due_date หรือ u_estimated_delivery)
+/// บริการค้นหาและดึงรายการเคสจากหน้า List ของ ServiceNow
+/// รองรับทั้ง:
+/// - Job 1: เคสที่ State = Assigned
+/// - Job 2: เคสที่ State = UAT และไม่มีการอัปเดตเกิน N วัน (sys_updated_on)
+/// - Job 3: เคสที่ใกล้ครบกำหนดตามฟิลด์วันที่ของตารางนั้น (due_date / u_estimated_delivery)
 /// </summary>
 public sealed class ServiceNowTicketDiscoveryService
 {
@@ -20,9 +23,6 @@ public sealed class ServiceNowTicketDiscoveryService
         _authService = authService;
     }
 
-    /// <summary>
-    /// Job 1: ค้นหารายการเคสในตารางที่ระบุ ซึ่ง Active = true, Assigned to = Me และมี State = sourceState (เช่น "Assigned")
-    /// </summary>
     public async Task<IReadOnlyList<DiscoveredTicketSummary>> DiscoverMyAssignedStateTicketsAsync(
         IPage page,
         string tableName,
@@ -59,8 +59,39 @@ public sealed class ServiceNowTicketDiscoveryService
     }
 
     /// <summary>
-    /// Job 2: ค้นหารายการเคสในตารางที่ระบุ ซึ่ง Active = true, Assigned to = Me และฟิลด์วันที่ (เช่น due_date หรือ u_estimated_delivery) ใกล้ครบกำหนด
+    /// ค้นหาเคสที่ Active = true, Assigned to = Me, ไม่มีการอัปเดตเกิน InactiveForDays วัน และมี State = "UAT"
     /// </summary>
+    public async Task<IReadOnlyList<DiscoveredTicketSummary>> DiscoverMyStaleUatTasksAsync(IPage page)
+    {
+        var options = _settings.AutoCloseStaleUatTasks;
+        var cleanTable = options.TableName.Trim();
+        var encodedQuery = ServiceNowRouteHelper.BuildStaleTasksEncodedQuery(options);
+
+        Console.WriteLine("-------------------------------------------------------------------------");
+        Console.WriteLine($"[JOB 2 - DISCOVER] กำลังค้นหาเคส '{cleanTable}' สถานะ '{options.UatState}' ที่ไม่มีการอัปเดตเกิน {options.InactiveForDays} วัน");
+        Console.WriteLine($"[FILTER]           Active = true | Assigned to = Me | Updated > {options.InactiveForDays} วันก่อน | State = '{options.UatState}'");
+
+        var staleRows = await FetchTicketsFromListQueryAsync(page, cleanTable, "due_date", encodedQuery);
+        if (staleRows.Count == 0)
+        {
+            return [];
+        }
+
+        var hasStateColumnInList = staleRows.Any(r => !string.IsNullOrWhiteSpace(r.ListDisplayedState));
+        if (hasStateColumnInList)
+        {
+            return staleRows
+                .Where(r => string.Equals(
+                    r.ListDisplayedState?.Trim(),
+                    options.UatState.Trim(),
+                    StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        Console.WriteLine($"[INFO] ไม่พบคอลัมน์ State บนหน้าตาราง '{cleanTable}_list' ระบบจะตรวจสถานะ '{options.UatState}' บนหน้าฟอร์มรายเคสแทน");
+        return staleRows;
+    }
+
     public async Task<IReadOnlyList<DiscoveredTicketSummary>> DiscoverMyDueSoonTicketsAsync(
         IPage page,
         string tableName,
@@ -72,7 +103,7 @@ public sealed class ServiceNowTicketDiscoveryService
         var encodedQuery = ServiceNowRouteHelper.BuildDueSoonEncodedQuery(options, cleanDateField);
 
         Console.WriteLine("-------------------------------------------------------------------------");
-        Console.WriteLine($"[JOB 2 - DISCOVER] กำลังค้นหาเคส '{cleanTable}' ที่ฟิลด์ '{cleanDateField}' ใกล้ครบกำหนด");
+        Console.WriteLine($"[JOB 3 - DISCOVER] กำลังค้นหาเคส '{cleanTable}' ที่ฟิลด์ '{cleanDateField}' ใกล้ครบกำหนด");
         Console.WriteLine(
             $"[FILTER]           Active = true | Assigned to = Me | {cleanDateField} ครบภายใน {options.DueWithinDays} วันข้างหน้า (รวมที่เลยกำหนดแล้ว: {(options.IncludeOverdue ? "ใช่" : "ไม่")})");
 
@@ -169,6 +200,7 @@ public sealed class ServiceNowTicketDiscoveryService
                 const numberColIdx = findColIndex('number');
                 const stateColIdx = findColIndex('state');
                 const dateColIdx = findColIndex(targetDateField.toLowerCase());
+                const updatedColIdx = findColIndex('sys_updated_on');
                 const shortDescColIdx = findColIndex('short_description');
 
                 const rows = Array.from(tableEl.querySelectorAll('tbody.list2_body tr.list_row, tbody tr.list_row'));
@@ -202,6 +234,7 @@ public sealed class ServiceNowTicketDiscoveryService
                         TicketNumber: numberText,
                         ListDisplayedState: readCellText(stateColIdx),
                         ListDisplayedDateValue: readCellText(dateColIdx),
+                        ListDisplayedUpdatedOn: readCellText(updatedColIdx),
                         ShortDescription: readCellText(shortDescColIdx)
                     });
                 }

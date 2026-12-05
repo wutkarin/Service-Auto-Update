@@ -36,6 +36,12 @@ public static class ServiceNowLocators
     public static string GetDateFieldInputSelector(string tableName, string dateFieldName) =>
         $"input[id='{tableName}.{dateFieldName}'], input[name='{tableName}.{dateFieldName}']";
 
+    /// <summary>
+    /// คืนค่า Selector ของช่อง Close notes / Resolution notes เช่น textarea[id='incident_task.close_notes']
+    /// </summary>
+    public static string GetCloseNotesFieldSelector(string tableName, string closeNotesFieldName) =>
+        $"textarea[id='{tableName}.{closeNotesFieldName}'], input[id='{tableName}.{closeNotesFieldName}'], [name='{tableName}.{closeNotesFieldName}']";
+
     public static string GetWorkNotesTextareaSelector(string tableName) =>
         $"textarea#activity-stream-work_notes-textarea, textarea[id='{tableName}.work_notes']";
 

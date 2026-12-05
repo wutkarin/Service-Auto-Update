@@ -25,11 +25,13 @@ if (settings.ServiceNowBaseUrl.Contains("YOUR_INSTANCE", StringComparison.Ordina
 }
 
 // รองรับ CLI Options:
-// - `dotnet run`                          -> รันปกติ (แสดงหน้าต่าง Chrome ตามค่า Headless ใน appsettings.json)
-// - `dotnet run -- --headless`            -> รันแบบซ่อนหน้าต่าง Chrome เบื้องหลัง (จะเด้งหน้าต่างเฉพาะตอน SSO หมดอายุ)
+// - `dotnet run`                          -> รันครบทั้ง 3 Job ตามลำดับ (Job 1 -> Job 2 UAT -> Job 3 Extend)
+// - `dotnet run -- --headless`            -> รันแบบซ่อนหน้าต่าง Chrome เบื้องหลัง
 // - `dotnet run -- --visible`             -> บังคับแสดงหน้าต่าง Chrome
-// - `dotnet run -- --table sc_task`       -> รันเฉพาะตารางที่ระบุ
-// - `dotnet run -- --job1` / `--job2`     -> รันเฉพาะ Job 1 หรือ Job 2
+// - `dotnet run -- --job1`                -> รันเฉพาะ Job 1 (Assigned -> Work In Progress + วันศุกร์ที่ 2)
+// - `dotnet run -- --job2` หรือ `--uat`    -> รันเฉพาะ Job 2 (ปิด/ยกเลิกเคส UAT ค้างเกิน 7 วัน ตาม close_notes)
+// - `dotnet run -- --job3` หรือ `--extend` -> รันเฉพาะ Job 3 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
+// - `dotnet run -- --table sc_task`       -> กรองเฉพาะตารางที่ระบุ
 // - `dotnet run -- .\tickets.json`        -> รันโหมดอ่านเคสจากไฟล์ JSON/CSV
 var fileArg = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal) && File.Exists(a));
 var isFileMode = fileArg is not null ||
@@ -41,9 +43,13 @@ bool? headlessOverride = args.Any(a => a.Equals("--headless", StringComparison.O
         ? false
         : null;
 
-var hasJob1Flag = args.Any(a => a.Equals("--job1", StringComparison.OrdinalIgnoreCase));
+var hasJob1Flag = args.Any(a => a.Equals("--job1", StringComparison.OrdinalIgnoreCase) ||
+                                a.Equals("--start-assigned", StringComparison.OrdinalIgnoreCase));
 var hasJob2Flag = args.Any(a => a.Equals("--job2", StringComparison.OrdinalIgnoreCase) ||
+                                a.Equals("--uat", StringComparison.OrdinalIgnoreCase));
+var hasJob3Flag = args.Any(a => a.Equals("--job3", StringComparison.OrdinalIgnoreCase) ||
                                 a.Equals("--extend", StringComparison.OrdinalIgnoreCase));
+var hasAnySpecificJobFlag = hasJob1Flag || hasJob2Flag || hasJob3Flag;
 
 string? tableFilter = null;
 for (var i = 0; i < args.Length - 1; i++)
@@ -55,11 +61,15 @@ for (var i = 0; i < args.Length - 1; i++)
     }
 }
 
-var runJob1 = !isFileMode && (hasJob1Flag || (!hasJob2Flag &&
+var runJob1 = !isFileMode && (hasJob1Flag || (!hasAnySpecificJobFlag &&
     settings.ExecutionMode.Equals("AutomatedJobs", StringComparison.OrdinalIgnoreCase) &&
     settings.AutoStartAssignedTasks.Enabled));
 
-var runJob2 = !isFileMode && (hasJob2Flag || (!hasJob1Flag &&
+var runJob2Uat = !isFileMode && (hasJob2Flag || (!hasAnySpecificJobFlag &&
+    settings.ExecutionMode.Equals("AutomatedJobs", StringComparison.OrdinalIgnoreCase) &&
+    settings.AutoCloseStaleUatTasks.Enabled));
+
+var runJob3Extend = !isFileMode && (hasJob3Flag || (!hasAnySpecificJobFlag &&
     (settings.ExecutionMode.Equals("AutomatedJobs", StringComparison.OrdinalIgnoreCase) ||
      settings.ExecutionMode.Equals("ExtendMyDueSoonTasks", StringComparison.OrdinalIgnoreCase)) &&
     settings.AutoExtendDueSoon.Enabled));
@@ -79,7 +89,6 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
     var discoveryService = new ServiceNowTicketDiscoveryService(settings, authService);
     var updater = new ServiceNowTicketUpdater(settings, authService);
 
-    // ตรวจสอบ Session / SSO (หากรัน Headless แล้ว Session หมดอายุ จะสลับเปิดหน้าต่างจริงขึ้นมาและคืนค่า page ใหม่ให้อัตโนมัติ)
     page = await authService.EnsureAuthenticatedAsync(page);
 
     if (isFileMode)
@@ -95,16 +104,8 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
     }
     else
     {
-        if (activeTargets.Count == 0)
-        {
-            Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine("[WARN] ไม่พบตารางเป้าหมายที่เปิดใช้งานใน TaskTableTargets (หรือตัวกรอง --table ไม่ตรงกับตารางใด)");
-            Console.ResetColor();
-            return 0;
-        }
-
         // =====================================================================
-        // JOB 1 (ดำเนินการก่อน): State "Assigned" -> "Work In Progress" + วันศุกร์ที่ 2
+        // JOB 1: State "Assigned" -> "Work In Progress" + วันศุกร์ที่ 2 ที่จะถึง
         // =====================================================================
         if (runJob1)
         {
@@ -143,8 +144,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                 if (assignedTickets.Count == 0)
                 {
                     Console.ForegroundColor = ConsoleColor.Green;
-                    Console.WriteLine(
-                        $"[JOB 1 | {tableName}] ไม่พบเคสของคุณที่อยู่ในสถานะ '{sourceState}'");
+                    Console.WriteLine($"[JOB 1 | {tableName}] ไม่พบเคสของคุณที่อยู่ในสถานะ '{sourceState}'");
                     Console.ResetColor();
                     continue;
                 }
@@ -182,11 +182,70 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
         }
 
         // =====================================================================
-        // JOB 2 (ดำเนินการถัดมา): ใกล้ครบกำหนดใน 3 วัน -> ขยายเวลา +7 วัน
+        // JOB 2 (รันก่อนต่อเวลา): เคส UAT ที่ไม่มีการอัปเดตเกิน 7 วัน -> อ่าน close_notes ([Resolved] / [Cancel])
         // =====================================================================
-        if (runJob2)
+        var uatCfg = settings.AutoCloseStaleUatTasks;
+        var shouldRunUatForFilter = string.IsNullOrWhiteSpace(tableFilter) ||
+                                    uatCfg.TableName.Trim().Equals(tableFilter, StringComparison.OrdinalIgnoreCase);
+
+        if (runJob2Uat && shouldRunUatForFilter)
         {
-            var job2Cfg = settings.AutoExtendDueSoon;
+            var uatTable = uatCfg.TableName.Trim();
+
+            Console.WriteLine();
+            Console.WriteLine("=========================================================================");
+            Console.WriteLine(
+                $" [JOB 2 | {uatTable}] ตรวจสอบเคส state = '{uatCfg.UatState}' ที่ไม่มีการอัปเดตเกิน {uatCfg.InactiveForDays} วัน");
+            Console.WriteLine(
+                $"         เงื่อนไข {uatTable}.{uatCfg.CloseNotesFieldName}: '{uatCfg.ResolvePrefix}' -> resolved_incident | '{uatCfg.CancelPrefix}' -> cancel_incident_task");
+            Console.WriteLine("=========================================================================");
+
+            var staleUatTickets = await discoveryService.DiscoverMyStaleUatTasksAsync(page);
+
+            if (staleUatTickets.Count == 0)
+            {
+                Console.ForegroundColor = ConsoleColor.Green;
+                Console.WriteLine(
+                    $"[JOB 2 | {uatTable}] ไม่พบเคสสถานะ '{uatCfg.UatState}' ของคุณที่ค้างเกิน {uatCfg.InactiveForDays} วัน");
+                Console.ResetColor();
+            }
+            else
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine(
+                    $"[JOB 2 | {uatTable}] พบเคสสถานะ '{uatCfg.UatState}' ที่ค้างเกิน {uatCfg.InactiveForDays} วัน จำนวน {staleUatTickets.Count} รายการ:");
+                foreach (var t in staleUatTickets)
+                {
+                    var updatedInfo = string.IsNullOrWhiteSpace(t.ListDisplayedUpdatedOn)
+                        ? ""
+                        : $" | Updated ล่าสุด: {t.ListDisplayedUpdatedOn}";
+                    var descInfo = string.IsNullOrWhiteSpace(t.ShortDescription) ? "" : $" | {t.ShortDescription}";
+                    Console.WriteLine($"  - {t.TicketNumber}{updatedInfo}{descInfo}");
+                }
+                Console.ResetColor();
+
+                foreach (var discovered in staleUatTickets)
+                {
+                    var uatItem = new TicketUpdateItem
+                    {
+                        JobName = $"Job2_CloseStaleUAT ({uatTable})",
+                        TicketNumber = discovered.TicketNumber,
+                        ExplicitTableName = uatTable,
+                        ExpectedCurrentState = uatCfg.UatState,
+                        ProcessCloseNotesDirective = true
+                    };
+
+                    results.Add(await updater.UpdateTicketAsync(page, uatItem));
+                }
+            }
+        }
+
+        // =====================================================================
+        // JOB 3: เคสที่ยัง Active ที่ใกล้ครบกำหนดใน 3 วัน -> ขยายเวลา +7 วัน
+        // =====================================================================
+        if (runJob3Extend)
+        {
+            var job3Cfg = settings.AutoExtendDueSoon;
 
             foreach (var target in activeTargets)
             {
@@ -196,7 +255,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                 Console.WriteLine();
                 Console.WriteLine("=========================================================================");
                 Console.WriteLine(
-                    $" [JOB 2 | {tableName}] ตรวจสอบ {tableName}.{dateFieldName} ที่จะครบภายใน {job2Cfg.DueWithinDays} วัน -> ขยายเวลา +{job2Cfg.ExtendByDays} วัน");
+                    $" [JOB 3 | {tableName}] ตรวจสอบ {tableName}.{dateFieldName} ที่จะครบภายใน {job3Cfg.DueWithinDays} วัน -> ขยายเวลา +{job3Cfg.ExtendByDays} วัน");
                 Console.WriteLine("=========================================================================");
 
                 var dueSoonTickets = await discoveryService.DiscoverMyDueSoonTicketsAsync(
@@ -208,14 +267,14 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                 {
                     Console.ForegroundColor = ConsoleColor.Green;
                     Console.WriteLine(
-                        $"[JOB 2 | {tableName}] ไม่พบเคสของคุณที่ {dateFieldName} จะครบกำหนดภายใน {job2Cfg.DueWithinDays} วันข้างหน้า");
+                        $"[JOB 3 | {tableName}] ไม่พบเคสของคุณที่ {dateFieldName} จะครบกำหนดภายใน {job3Cfg.DueWithinDays} วันข้างหน้า");
                     Console.ResetColor();
                     continue;
                 }
 
                 Console.ForegroundColor = ConsoleColor.Cyan;
                 Console.WriteLine(
-                    $"[JOB 2 | {tableName}] พบเคสที่กำลังจะถึงกำหนดจำนวน {dueSoonTickets.Count} รายการ (จะขยาย {dateFieldName} ออกไปอีก +{job2Cfg.ExtendByDays} วัน):");
+                    $"[JOB 3 | {tableName}] พบเคสที่กำลังจะถึงกำหนดจำนวน {dueSoonTickets.Count} รายการ (จะขยาย {dateFieldName} ออกไปอีก +{job3Cfg.ExtendByDays} วัน):");
                 foreach (var t in dueSoonTickets)
                 {
                     var dueInfo = string.IsNullOrWhiteSpace(t.ListDisplayedDateValue)
@@ -226,29 +285,29 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                 }
                 Console.ResetColor();
 
-                var proceedJob2 = true;
-                if (job2Cfg.RequireConfirmation && !browserManager.IsCurrentlyHeadless)
+                var proceedJob3 = true;
+                if (job3Cfg.RequireConfirmation && !browserManager.IsCurrentlyHeadless)
                 {
                     Console.Write(
-                        $"ยืนยันการขยาย {tableName}.{dateFieldName} (+{job2Cfg.ExtendByDays} วัน) ทั้งหมด {dueSoonTickets.Count} รายการหรือไม่? (Y/N): ");
+                        $"ยืนยันการขยาย {tableName}.{dateFieldName} (+{job3Cfg.ExtendByDays} วัน) ทั้งหมด {dueSoonTickets.Count} รายการหรือไม่? (Y/N): ");
                     var answer = Console.ReadLine()?.Trim();
-                    proceedJob2 = string.Equals(answer, "Y", StringComparison.OrdinalIgnoreCase);
+                    proceedJob3 = string.Equals(answer, "Y", StringComparison.OrdinalIgnoreCase);
                 }
 
-                if (proceedJob2)
+                if (proceedJob3)
                 {
                     foreach (var discovered in dueSoonTickets)
                     {
                         var updateItem = new TicketUpdateItem
                         {
-                            JobName = $"Job2_ExtendDate ({tableName})",
+                            JobName = $"Job3_ExtendDate ({tableName})",
                             TicketNumber = discovered.TicketNumber,
                             ExplicitTableName = tableName,
                             DateFieldName = dateFieldName,
-                            ExtendDueDateByDays = job2Cfg.ExtendByDays,
-                            WorkNotes = string.IsNullOrWhiteSpace(job2Cfg.WorkNotesTemplate)
+                            ExtendDueDateByDays = job3Cfg.ExtendByDays,
+                            WorkNotes = string.IsNullOrWhiteSpace(job3Cfg.WorkNotesTemplate)
                                 ? null
-                                : job2Cfg.WorkNotesTemplate
+                                : job3Cfg.WorkNotesTemplate
                         };
 
                         results.Add(await updater.UpdateTicketAsync(page, updateItem));
@@ -256,7 +315,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                 }
                 else
                 {
-                    Console.WriteLine($"[JOB 2 | {tableName}] ยกเลิกการอัปเดตตามคำสั่งผู้ใช้");
+                    Console.WriteLine($"[JOB 3 | {tableName}] ยกเลิกการอัปเดตตามคำสั่งผู้ใช้");
                 }
             }
         }

@@ -21,14 +21,21 @@
 
 เมื่อสั่งรันในโหมดเริ่มต้น (`ExecutionMode = "AutomatedJobs"`) ระบบจะทำงานตามลำดับดังนี้:
 
-### Job 1 (ดำเนินการก่อน): รับงานอัตโนมัติ (`Assigned` -> `Work In Progress`)
-- ค้นหาเคสที่ **`Active = true`** และ **`Assigned to = Me`** (อ้างอิงตามบัญชีที่ล็อกอินใน Browser) ซึ่งมีสถานะ **`Assigned`**
+### Job 1: รับงานอัตโนมัติ (`Assigned` -> `Work In Progress`)
+- ค้นหาเคสที่ **`Active = true`** และ **`Assigned to = Me`** ซึ่งมีสถานะ **`Assigned`**
 - เปลี่ยนสถานะเป็น **`Work In Progress`**
 - ตั้งค่าวันส่งมอบเป็น **วันศุกร์ที่ 2 ที่จะถึงนับจากวันปัจจุบัน เวลา `17:00:00`**:
   - ตาราง `incident_task` -> อัปเดตฟิลด์ `due_date`
   - ตาราง `sc_task` -> อัปเดตฟิลด์ `u_estimated_delivery`
 
-### Job 2 (ดำเนินการถัดมา): ขยายเวลาเคสใกล้ครบกำหนด (`+7 วัน`)
+### Job 2: ปิดหรือยกเลิกเคส `UAT` ที่ค้างเกิน 7 วันอัตโนมัติ (`AutoCloseStaleUatTasks`)
+- ค้นหา `incident_task` ที่ **`Active = true`**, **`Assigned to = Me`**, **`State = "UAT"`** และ **ไม่มีการอัปเดตเกิน 7 วัน** (`sys_updated_on` เกิน 168 ชั่วโมง)
+- ตรวจสอบข้อความที่เตรียมไว้ในช่อง **`incident_task.close_notes`**:
+  - ขึ้นต้นด้วย **`[Resolved] {ข้อความ}`** -> ตัดคำว่า `[Resolved]` ออกให้เหลือเฉพาะข้อความจริง แล้วสั่ง **`resolved_incident`** (`Resolve Incident Task`)
+  - ขึ้นต้นด้วย **`[Cancel] {ข้อความ}`** -> ตัดคำว่า `[Cancel]` ออกให้เหลือเฉพาะข้อความจริง แล้วสั่ง **`cancel_incident_task`** (`Cancel Task`)
+  - กรณีว่างเปล่าหรือไม่ได้ระบุคำสั่งข้างต้น -> ข้ามเคส (`Skip`) โดยไม่แตะต้องข้อมูล
+
+### Job 3: ขยายเวลาเคสใกล้ครบกำหนด (`+7 วัน`)
 - ค้นหาเคสที่ **`Active = true`** และ **`Assigned to = Me`** ที่ยังไม่เลยกำหนด แต่จะครบกำหนดภายใน **3 วันข้างหน้า**
 - บวกวันเพิ่มออกไปอีก **`+7 วัน` (1 สัปดาห์)** ตามรูปแบบวันที่ของโปรไฟล์ผู้ใช้โดยไม่บวกซ้ำซ้อนในรอบรันถัดไป:
   - ตาราง `incident_task` -> ขยายเวลาฟิลด์ `due_date`
@@ -122,11 +129,14 @@ dotnet run -- --table incident_task
 # รันเฉพาะ Job 1 (Assigned -> Work In Progress + วันศุกร์ที่ 2)
 dotnet run -- --job1
 
-# รันเฉพาะ Job 2 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
-dotnet run -- --job2
+# รันเฉพาะ Job 2 (ปิด/ยกเลิกเคส UAT ค้างเกิน 7 วันตาม close_notes)
+dotnet run -- --uat
 
-# ผสมตัวกรอง เช่น รันเฉพาะ Job 1 ของ sc_task แบบซ่อนหน้าต่าง
-dotnet run -- --headless --job1 --table sc_task
+# รันเฉพาะ Job 3 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
+dotnet run -- --extend
+
+# ผสมตัวกรอง เช่น รันเฉพาะ Job 2 (UAT) แบบซ่อนหน้าต่าง
+dotnet run -- --headless --uat
 ```
 
 ### 3. โหมดระบุรายการเคสเองจากไฟล์ (`tickets.json` / `tickets.csv`)

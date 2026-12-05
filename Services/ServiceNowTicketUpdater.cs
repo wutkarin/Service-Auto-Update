@@ -8,10 +8,10 @@ namespace ServiceNowAutoUpdater.Services;
 
 /// <summary>
 /// บริการอัปเดตเคส (Ticket) บน ServiceNow Next Experience UI
-/// รองรับการระบุชื่อฟิลด์วันที่แบบไดนามิกต่อตาราง เช่น:
-/// - incident_task -> due_date
-/// - sc_task       -> u_estimated_delivery
-/// พร้อมตรวจสอบชนิดฟิลด์อัตโนมัติว่าเป็น Date/Time (glide_element_date_time) หรือ Date-only (glide_element_date)
+/// รองรับ:
+/// - Job 1: เปลี่ยน State (Assigned -> Work In Progress) + ตั้งวันศุกร์ที่ 2
+/// - Job 2: อ่านคำสั่ง [Resolved] / [Cancel] ใน close_notes ของเคส UAT ค้างเกิน 7 วัน แล้วสั่ง resolved_incident หรือ cancel_incident_task
+/// - Job 3: ขยายเวลา due_date / u_estimated_delivery ออกไป +7 วัน
 /// </summary>
 public sealed class ServiceNowTicketUpdater
 {
@@ -30,6 +30,15 @@ public sealed class ServiceNowTicketUpdater
         string? ActivatedTabName,
         string? HiddenParentDesc);
 
+    private sealed record TextFieldInspection(
+        bool Exists,
+        bool IsVisible,
+        string CurrentValue,
+        bool IsReadOnlyAttr,
+        bool HasGForm,
+        string? ActivatedTabName,
+        string? HiddenParentDesc);
+
     private sealed record StateTransitionPlan(
         string Mode,
         string? MatchedOptionValue,
@@ -37,6 +46,13 @@ public sealed class ServiceNowTicketUpdater
         string? ActionButtonLabel,
         List<string> AvailableOptions,
         List<string> VisibleHeaderButtons);
+
+    private sealed record ResolvedUiActionButton(
+        bool Found,
+        string? ButtonSelector,
+        string? ButtonLabel,
+        string? ButtonId,
+        List<string> VisibleButtons);
 
     public ServiceNowTicketUpdater(AppSettings settings, ServiceNowAuthService authService)
     {
@@ -55,7 +71,8 @@ public sealed class ServiceNowTicketUpdater
 
         try
         {
-            if (string.IsNullOrWhiteSpace(item.TargetState) &&
+            if (!item.ProcessCloseNotesDirective &&
+                string.IsNullOrWhiteSpace(item.TargetState) &&
                 string.IsNullOrWhiteSpace(item.DueDate) &&
                 item.TargetDueDateTime is null &&
                 item.ExtendDueDateByDays is null &&
@@ -77,7 +94,7 @@ public sealed class ServiceNowTicketUpdater
 
             Console.WriteLine("-------------------------------------------------------------------------");
             var jobPrefix = string.IsNullOrWhiteSpace(item.JobName) ? "" : $"[{item.JobName}] ";
-            Console.WriteLine($"[TICKET] {jobPrefix}กำลังเปิดเคส {ticketNumber} (Table: {tableName}, DateField: {dateFieldName})");
+            Console.WriteLine($"[TICKET] {jobPrefix}กำลังเปิดเคส {ticketNumber} (Table: {tableName})");
             Console.WriteLine($"[URL]    {targetUrl}");
 
             var formFrame = await NavigateToTicketFormAsync(page, targetUrl);
@@ -104,6 +121,19 @@ public sealed class ServiceNowTicketUpdater
                     IsSuccess = true,
                     IsSkipped = true
                 };
+            }
+
+            // กรณีโหมดอ่านคำสั่ง [Resolved] / [Cancel] จาก close_notes (สำหรับเคส UAT ค้างเกิน 7 วัน)
+            if (item.ProcessCloseNotesDirective)
+            {
+                return await ExecuteStaleUatCloseNotesDirectiveAsync(
+                    page,
+                    formFrame,
+                    targetUrl,
+                    item,
+                    tableName,
+                    ticketNumber,
+                    previousState);
             }
 
             // 1) จัดการฟิลด์วันที่เป้าหมาย (เช่น incident_task.due_date หรือ sc_task.u_estimated_delivery)
@@ -201,7 +231,7 @@ public sealed class ServiceNowTicketUpdater
             var submitBtn = customSubmitButton ?? formFrame.Locator(ServiceNowLocators.UpdateButtonSelector).First;
             await ClickActionButtonAndVerifySuccessAsync(page, formFrame, submitBtn, submitActionLabel, ticketNumber);
 
-            // 5) ตรวจสอบค่าจริงหลังบันทึก ([VERIFY]) ทั้ง State และฟิลด์วันที่เป้าหมาย
+            // 5) ตรวจสอบค่าจริงหลังบันทึก ([VERIFY])
             if (!string.IsNullOrWhiteSpace(item.TargetState) || (dateWasModified && !string.IsNullOrWhiteSpace(appliedDateValue)))
             {
                 await VerifyAndEnsurePersistedAsync(
@@ -227,6 +257,7 @@ public sealed class ServiceNowTicketUpdater
                 DateFieldName = dateFieldName,
                 PreviousState = previousState,
                 TargetState = item.TargetState,
+                AppliedAction = submitActionLabel,
                 PreviousDueDate = previousDateValue,
                 DueDate = appliedDateValue,
                 IsSuccess = true
@@ -259,6 +290,352 @@ public sealed class ServiceNowTicketUpdater
                 ScreenshotPath = screenshotPath
             };
         }
+    }
+
+    /// <summary>
+    /// อ่านค่าจากฟิลด์ close_notes บนเคส UAT:
+    /// - "[Resolved] ..." -> ตัดคำว่า [Resolved] ออก แล้วกดปุ่ม resolved_incident (Resolve Incident Task)
+    /// - "[Cancel] ..."   -> ตัดคำว่า [Cancel] ออก แล้วกดปุ่ม cancel_incident_task (Cancel Task)
+    /// - อื่นๆ / ว่างเปล่า   -> ข้ามเคส (Skip)
+    /// </summary>
+    private async Task<TicketUpdateResult> ExecuteStaleUatCloseNotesDirectiveAsync(
+        IPage page,
+        IFrameLocator formFrame,
+        string targetUrl,
+        TicketUpdateItem item,
+        string tableName,
+        string ticketNumber,
+        string? previousState)
+    {
+        var uatCfg = _settings.AutoCloseStaleUatTasks;
+        var closeNotesField = uatCfg.CloseNotesFieldName.Trim();
+
+        var (closeNotesInput, inspection) = await PrepareAndInspectTextFieldAsync(formFrame, tableName, closeNotesField);
+        if (!inspection.Exists)
+        {
+            throw new InvalidOperationException(
+                $"ไม่พบฟิลด์ '{tableName}.{closeNotesField}' บนหน้าฟอร์มของเคส {ticketNumber}");
+        }
+
+        var rawCloseNotes = inspection.CurrentValue;
+        if (string.IsNullOrWhiteSpace(rawCloseNotes))
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine(
+                $"[SKIP]   ข้ามเคส {ticketNumber}: ช่อง {tableName}.{closeNotesField} ว่างเปล่า (ไม่ได้ระบุ '{uatCfg.ResolvePrefix}' หรือ '{uatCfg.CancelPrefix}')");
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = item.JobName,
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                PreviousState = previousState,
+                TargetState = previousState,
+                IsSuccess = true,
+                IsSkipped = true
+            };
+        }
+
+        bool isResolve = rawCloseNotes.StartsWith(uatCfg.ResolvePrefix, StringComparison.OrdinalIgnoreCase);
+        bool isCancel = !isResolve && rawCloseNotes.StartsWith(uatCfg.CancelPrefix, StringComparison.OrdinalIgnoreCase);
+
+        if (!isResolve && !isCancel)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine(
+                $"[SKIP]   ข้ามเคส {ticketNumber}: ช่อง {tableName}.{closeNotesField} ไม่ได้ขึ้นต้นด้วย '{uatCfg.ResolvePrefix}' หรือ '{uatCfg.CancelPrefix}'");
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = item.JobName,
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                PreviousState = previousState,
+                TargetState = previousState,
+                IsSuccess = true,
+                IsSkipped = true
+            };
+        }
+
+        var matchedPrefix = isResolve ? uatCfg.ResolvePrefix : uatCfg.CancelPrefix;
+        var cleanedCloseNotes = uatCfg.StripPrefixBeforeSave
+            ? rawCloseNotes[matchedPrefix.Length..].TrimStart()
+            : rawCloseNotes;
+
+        if (string.IsNullOrWhiteSpace(cleanedCloseNotes))
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine(
+                $"[SKIP]   ข้ามเคส {ticketNumber}: พบคำสั่ง '{matchedPrefix}' แต่ไม่มีข้อความรายละเอียดต่อท้ายในช่อง {tableName}.{closeNotesField}");
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = item.JobName,
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                PreviousState = previousState,
+                TargetState = previousState,
+                IsSuccess = true,
+                IsSkipped = true
+            };
+        }
+
+        var actionIdentifiers = isResolve
+            ? uatCfg.ResolveActionIdentifiers
+            : uatCfg.CancelActionIdentifiers;
+        var actionGoalName = isResolve ? "resolved_incident" : "cancel_incident_task";
+
+        Console.WriteLine($"[STEP]   ตรวจพบคำสั่ง '{matchedPrefix}' ใน {tableName}.{closeNotesField} -> เตรียมสั่ง '{actionGoalName}'");
+
+        // ตัดคำนำหน้า [Resolved] / [Cancel] ออกจาก close_notes ก่อนกดปุ่มปิด/ยกเลิกเคส
+        if (!string.Equals(rawCloseNotes, cleanedCloseNotes, StringComparison.Ordinal))
+        {
+            await ApplyTextFieldValueAsync(
+                closeNotesInput,
+                inspection,
+                tableName,
+                closeNotesField,
+                ticketNumber,
+                cleanedCloseNotes);
+        }
+
+        // ค้นหาปุ่ม UI Action (จับคู่ได้ทั้ง id/action_name เช่น resolved_incident, cancel_incident_task และชื่อบนปุ่ม เช่น Resolve Incident Task, Cancel Task)
+        var actionButtonInfo = await ResolveUiActionButtonAsync(formFrame, actionIdentifiers);
+        if (!actionButtonInfo.Found || string.IsNullOrWhiteSpace(actionButtonInfo.ButtonSelector))
+        {
+            throw new InvalidOperationException(
+                $"ไม่พบปุ่มสำหรับคำสั่ง '{actionGoalName}' บนหน้าฟอร์มเคส {ticketNumber} | ปุ่มที่พบบนหน้าฟอร์ม: [{string.Join(", ", actionButtonInfo.VisibleButtons)}]");
+        }
+
+        var actionBtnLocator = formFrame.Locator(actionButtonInfo.ButtonSelector).First;
+        var displayBtnName = !string.IsNullOrWhiteSpace(actionButtonInfo.ButtonId)
+            ? $"{actionButtonInfo.ButtonLabel} (id={actionButtonInfo.ButtonId})"
+            : actionButtonInfo.ButtonLabel!;
+
+        await ClickActionButtonAndVerifySuccessAsync(page, formFrame, actionBtnLocator, displayBtnName, ticketNumber);
+
+        // เปิดตรวจสอบหลังบันทึกว่าสถานะเปลี่ยนออกจาก "UAT" จริง
+        var verifyFrame = await NavigateToTicketFormAsync(page, targetUrl);
+        await VerifyTicketRecordLoadedAsync(verifyFrame, ticketNumber, tableName);
+        var finalState = await ReadCurrentStateDisplayAsync(verifyFrame, tableName);
+
+        if (string.Equals(finalState?.Trim(), uatCfg.UatState.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"กดปุ่ม '{displayBtnName}' แล้วแต่สถานะของเคส {ticketNumber} ยังคงค้างอยู่ที่ '{finalState}' (อาจมีฟิลด์บังคับอื่นที่ยังไม่ได้กรอก)");
+        }
+
+        Console.WriteLine($"[VERIFY] ยืนยันสถานะเคส {ticketNumber} เปลี่ยนจาก '{previousState}' -> '{finalState}' เรียบร้อยแล้ว");
+
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine(
+            $"[SUCCESS] ดำเนินการ '{actionGoalName}' เคส {ticketNumber} (State: '{previousState}' -> '{finalState}') สำเร็จ!");
+        Console.ResetColor();
+
+        return new TicketUpdateResult
+        {
+            JobName = item.JobName,
+            TicketNumber = ticketNumber,
+            TableName = tableName,
+            PreviousState = previousState,
+            TargetState = finalState,
+            AppliedAction = actionGoalName,
+            IsSuccess = true
+        };
+    }
+
+    private async Task<(ILocator Input, TextFieldInspection Info)> PrepareAndInspectTextFieldAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string fieldName)
+    {
+        var selector = ServiceNowLocators.GetCloseNotesFieldSelector(tableName, fieldName);
+        var fieldLocator = formFrame.Locator(selector).First;
+
+        if (await fieldLocator.CountAsync() == 0)
+        {
+            return (fieldLocator, new TextFieldInspection(false, false, "", false, false, null, null));
+        }
+
+        var json = await fieldLocator.EvaluateAsync<string>(
+            @"(el, fName) => {
+                const doc = el.ownerDocument;
+                const win = doc.defaultView;
+                let activatedTabName = null;
+
+                const tabSection = el.closest('span.tabs2_section, div.tabs2_section');
+                if (tabSection && el.offsetParent === null) {
+                    const allSections = Array.from(doc.querySelectorAll('span.tabs2_section, div.tabs2_section'));
+                    const idx = allSections.indexOf(tabSection);
+                    if (idx >= 0) {
+                        if (win?.g_tabs2Sections && typeof win.g_tabs2Sections.setActive === 'function') {
+                            win.g_tabs2Sections.setActive(idx);
+                        } else {
+                            const tabHeaders = Array.from(doc.querySelectorAll('#tabs2_section .tab_header, #tabs2_section .tabs2_tab, #tabs2_section [role=""tab""]'));
+                            if (tabHeaders[idx]) {
+                                tabHeaders[idx].click();
+                            }
+                        }
+                        const captions = Array.from(doc.querySelectorAll('#tabs2_section .tab_caption_text'));
+                        activatedTabName = captions[idx]?.textContent?.trim() || `Tab#${idx + 1}`;
+                    }
+                }
+
+                const collapsedContent = el.closest('.section-content');
+                if (collapsedContent && win.getComputedStyle(collapsedContent).display === 'none') {
+                    const sectionRoot = collapsedContent.closest('.section_header_content_no_scroll, .form_body, div[id^=""section.""]');
+                    const toggleBtn = sectionRoot?.querySelector('button.section_toggle, .section_view');
+                    if (toggleBtn) {
+                        toggleBtn.click();
+                    }
+                }
+
+                const isVisible = el.offsetParent !== null && win.getComputedStyle(el).visibility !== 'hidden';
+                if (isVisible) {
+                    el.scrollIntoView({ block: 'center' });
+                }
+
+                let hiddenParentDesc = null;
+                if (!isVisible) {
+                    let cur = el;
+                    while (cur && cur !== doc.body) {
+                        const style = win.getComputedStyle(cur);
+                        if (style.display === 'none' || style.visibility === 'hidden') {
+                            hiddenParentDesc = `${cur.tagName.toLowerCase()}${cur.id ? '#' + cur.id : ''}`;
+                            break;
+                        }
+                        cur = cur.parentElement;
+                    }
+                }
+
+                const hasGForm = Boolean(win?.g_form && typeof win.g_form.setValue === 'function');
+                let currentVal = (el.value || '').trim();
+                if (!currentVal && win?.g_form && typeof win.g_form.getValue === 'function') {
+                    currentVal = String(win.g_form.getValue(fName) || '').trim();
+                }
+
+                return JSON.stringify({
+                    Exists: true,
+                    IsVisible: isVisible,
+                    CurrentValue: currentVal,
+                    IsReadOnlyAttr: Boolean(el.readOnly || el.disabled || el.getAttribute('readonly') === 'readonly'),
+                    HasGForm: hasGForm,
+                    ActivatedTabName: activatedTabName,
+                    HiddenParentDesc: hiddenParentDesc
+                });
+            }",
+            fieldName);
+
+        var inspection = JsonSerializer.Deserialize<TextFieldInspection>(json)
+            ?? throw new InvalidOperationException($"ไม่สามารถอ่านข้อมูลฟิลด์ {tableName}.{fieldName} ได้");
+
+        if (!string.IsNullOrWhiteSpace(inspection.ActivatedTabName))
+        {
+            Console.WriteLine($"[STEP]   สลับเปิดแท็บ '{inspection.ActivatedTabName}' เพื่อเข้าถึงฟิลด์ {tableName}.{fieldName}");
+        }
+
+        return (fieldLocator, inspection);
+    }
+
+    private async Task ApplyTextFieldValueAsync(
+        ILocator fieldLocator,
+        TextFieldInspection inspection,
+        string tableName,
+        string fieldName,
+        string ticketNumber,
+        string newValue)
+    {
+        Console.WriteLine($"[STEP]   อัปเดตข้อความใน {tableName}.{fieldName} (ตัดคำนำหน้าออกก่อนบันทึก)");
+
+        if (inspection.IsVisible && !inspection.IsReadOnlyAttr)
+        {
+            await fieldLocator.FillAsync(newValue, new LocatorFillOptions
+            {
+                Timeout = _settings.ActionTimeoutMs
+            });
+            await fieldLocator.DispatchEventAsync("change");
+            await fieldLocator.BlurAsync();
+            return;
+        }
+
+        if (inspection.HasGForm)
+        {
+            await fieldLocator.EvaluateAsync(
+                @"(el, args) => {
+                    el.ownerDocument.defaultView.g_form.setValue(args.field, args.val);
+                }",
+                new { field = fieldName, val = newValue });
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"ไม่สามารถแก้ไขช่อง {tableName}.{fieldName} ของเคส {ticketNumber} ได้เนื่องจากถูกล็อก Read-only หรือถูกซ่อนอยู่");
+    }
+
+    private static async Task<ResolvedUiActionButton> ResolveUiActionButtonAsync(
+        IFrameLocator formFrame,
+        IReadOnlyList<string> identifiers)
+    {
+        var json = await formFrame.Locator("body").EvaluateAsync<string>(
+            @"(bodyEl, candidates) => {
+                const doc = bodyEl.ownerDocument;
+                const win = doc.defaultView;
+
+                const buttons = Array.from(doc.querySelectorAll('button.form_action_button, button.action_context, .navbar_ui_actions button, button[id]'));
+                const visibleButtons = buttons.filter(b =>
+                    b.offsetParent !== null &&
+                    !b.disabled &&
+                    win.getComputedStyle(b).visibility !== 'hidden');
+
+                const visibleLabels = [...new Set(
+                    visibleButtons.map(b => {
+                        const txt = (b.textContent || '').trim();
+                        return b.id ? `${txt} (id=${b.id})` : txt;
+                    }).filter(Boolean)
+                )];
+
+                // ล้างแอตทริบิวต์ชั่วคราวเดิมก่อนค้นหาใหม่
+                for (const old of doc.querySelectorAll('[data-pw-close-action]')) {
+                    old.removeAttribute('data-pw-close-action');
+                }
+
+                for (const candidate of candidates) {
+                    const norm = candidate.trim().toLowerCase();
+                    const found = visibleButtons.find(b => {
+                        const idAttr = (b.id || '').trim().toLowerCase();
+                        const nameAttr = (b.getAttribute('name') || '').trim().toLowerCase();
+                        const gsftAction = (b.getAttribute('gsft_action_name') || '').trim().toLowerCase();
+                        const textVal = (b.textContent || '').trim().toLowerCase();
+                        return idAttr === norm || nameAttr === norm || gsftAction === norm || textVal === norm;
+                    });
+
+                    if (found) {
+                        found.setAttribute('data-pw-close-action', 'true');
+                        return JSON.stringify({
+                            Found: true,
+                            ButtonSelector: ""button[data-pw-close-action='true']"",
+                            ButtonLabel: (found.textContent || '').trim(),
+                            ButtonId: found.id || null,
+                            VisibleButtons: visibleLabels
+                        });
+                    }
+                }
+
+                return JSON.stringify({
+                    Found: false,
+                    ButtonSelector: null,
+                    ButtonLabel: null,
+                    ButtonId: null,
+                    VisibleButtons: visibleLabels
+                });
+            }",
+            identifiers);
+
+        return JsonSerializer.Deserialize<ResolvedUiActionButton>(json)
+            ?? new ResolvedUiActionButton(false, null, null, null, []);
     }
 
     private async Task<IFrameLocator> NavigateToTicketFormAsync(IPage page, string targetUrl)
@@ -927,7 +1304,22 @@ public sealed class ServiceNowTicketUpdater
             }
         }
 
+        // รองรับกรณีปุ่ม UI Action (เช่น Cancel Task) เด้ง Browser confirm("Are you sure...") ขึ้นมาถามยืนยัน
+        async void OnDialog(object? sender, IDialog dialog)
+        {
+            try
+            {
+                Console.WriteLine($"[DIALOG] ตอบตกลง Popup ยืนยันอัตโนมัติ: '{dialog.Message}'");
+                await dialog.AcceptAsync();
+            }
+            catch
+            {
+                // เพิกเฉยหาก Dialog ถูกปิดไปแล้ว
+            }
+        }
+
         page.FrameNavigated += OnFrameNavigated;
+        page.Dialog += OnDialog;
 
         try
         {
@@ -977,6 +1369,7 @@ public sealed class ServiceNowTicketUpdater
         finally
         {
             page.FrameNavigated -= OnFrameNavigated;
+            page.Dialog -= OnDialog;
         }
     }
 

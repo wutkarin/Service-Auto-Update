@@ -63,7 +63,30 @@ public static class ServiceNowRouteHelper
     }
 
     /// <summary>
-    /// สร้าง Encoded Query สำหรับ Job 2 ตามชื่อฟิลด์วันที่ของแต่ละตาราง (เช่น due_date หรือ u_estimated_delivery)
+    /// สร้าง Encoded Query สำหรับดึงเคสที่ Active = true, Assigned to = Me และไม่มีการอัปเดตเกิน InactiveForDays วัน
+    /// (sys_updated_on เก่ากว่า N*24 ชั่วโมง)
+    /// </summary>
+    public static string BuildStaleTasksEncodedQuery(AutoCloseStaleUatTasksSettings options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.CustomEncodedQuery))
+        {
+            return options.CustomEncodedQuery.Trim();
+        }
+
+        var hoursAgo = Math.Max(1, options.InactiveForDays) * 24;
+        var conditions = new List<string>
+        {
+            "active=true",
+            $"assigned_toDYNAMIC{DynamicMeFilterSysId}",
+            $"sys_updated_onRELATIVELT@hour@ago@{hoursAgo}",
+            "ORDERBYsys_updated_on"
+        };
+
+        return string.Join("^", conditions);
+    }
+
+    /// <summary>
+    /// สร้าง Encoded Query สำหรับ Job ขยายเวลาตามชื่อฟิลด์วันที่ของแต่ละตาราง (เช่น due_date หรือ u_estimated_delivery)
     /// </summary>
     public static string BuildDueSoonEncodedQuery(AutoExtendDueSoonSettings options, string dateFieldName)
     {
