@@ -32,7 +32,96 @@ if (settings.ServiceNowBaseUrl.Contains("YOUR_INSTANCE", StringComparison.Ordina
 // - `dotnet run -- --job2` หรือ `--uat`    -> รันเฉพาะ Job 2 (ปิด/ยกเลิกเคส UAT ค้างเกิน 7 วัน ตาม close_notes)
 // - `dotnet run -- --job3` หรือ `--extend` -> รันเฉพาะ Job 3 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
 // - `dotnet run -- --table sc_task`       -> กรองเฉพาะตารางที่ระบุ
+// - `dotnet run -- --test-email`          -> ทดสอบส่งอีเมลผ่าน Azure Logic App (ไม่เปิด Chrome)
+// - `dotnet run -- --test-cursor-draft`   -> ทดสอบให้ Cursor CLI ช่วย Draft Email แจ้งรับทราบเคส (ไม่เปิด Chrome และไม่ส่งอีเมลจริง)
 // - `dotnet run -- .\tickets.json`        -> รันโหมดอ่านเคสจากไฟล์ JSON/CSV
+if (args.Any(a => a.Equals("--test-cursor-draft", StringComparison.OrdinalIgnoreCase)))
+{
+    var drafter = new CursorEmailDrafterService(settings.AutoStartAssignedTasks.AcknowledgmentEmail, settings.LogDirectory);
+    var sampleFriday = ServiceNowDateHelper.CalculateNthUpcomingFriday(
+        DateTime.Now,
+        settings.AutoStartAssignedTasks.UpcomingFridayOccurrence,
+        settings.AutoStartAssignedTasks.DefaultDueTime);
+
+    var sampleResult = new TicketUpdateResult
+    {
+        JobName = "Job1_AssignedToWIP (incident_task)",
+        TicketNumber = "ITASK0099999",
+        TableName = "incident_task",
+        DateFieldName = "due_date",
+        PreviousState = "Assigned",
+        TargetState = "Work In Progress",
+        DueDate = ServiceNowDateHelper.FormatForServiceNow(sampleFriday, "yyyy-MM-dd HH:mm:ss"),
+        IsSuccess = true,
+        NotificationContext = new TicketNotificationContext
+        {
+            IsMainTask = true,
+            IncidentNumber = "INC0099999",
+            ShortDescription = "ไม่สามารถเข้าใช้งานระบบรายงานยอดขายประจำเดือนได้",
+            Description = "ผู้ใช้งานแจ้งว่าเมื่อกด Export รายงานยอดขายประจำเดือน ระบบแสดงข้อความ Error 500 Internal Server Error ตั้งแต่ช่วงเช้าวันนี้",
+            RaisedByName = "สมชาย ใจดี",
+            RaisedByEmail = "somchai@example.com",
+            RaisedForName = "สมหญิง รักงาน",
+            RaisedForEmail = "somying@example.com",
+            AssignedToName = "Karin Pakkeeree",
+            AssignedToEmail = "karin.pakkeeree@itone.co.th",
+            TicketUrl = $"{settings.ServiceNowBaseUrl.TrimEnd('/')}/nav_to.do?uri=incident.do?sysparm_query=number=INC0099999"
+        }
+    };
+
+    var draft = await drafter.DraftAcknowledgmentEmailAsync(sampleResult);
+    if (draft.IsSuccess)
+    {
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"[CURSOR] ทดสอบ Draft Email สำเร็จ (Fallback: {draft.UsedFallbackTemplate})");
+        Console.WriteLine($"[SUBJECT] {draft.Subject}");
+        if (!string.IsNullOrWhiteSpace(draft.DraftFilePath))
+        {
+            Console.WriteLine($"[DRAFT]   บันทึกไฟล์ตัวอย่างไว้ที่: {draft.DraftFilePath}");
+        }
+        Console.ResetColor();
+        return 0;
+    }
+
+    Console.ForegroundColor = ConsoleColor.Red;
+    Console.WriteLine($"[CURSOR] ทดสอบ Draft Email ล้มเหลว: {draft.ErrorMessage}");
+    Console.ResetColor();
+    return 1;
+}
+
+if (args.Any(a => a.Equals("--test-email", StringComparison.OrdinalIgnoreCase)))
+{
+    string? testToOverride = null;
+    for (var i = 0; i < args.Length - 1; i++)
+    {
+        if (args[i].Equals("--to", StringComparison.OrdinalIgnoreCase))
+        {
+            testToOverride = args[i + 1].Trim();
+            break;
+        }
+    }
+
+    using var emailService = new LogicAppEmailService(settings.EmailNotification);
+    Console.WriteLine($"[EMAIL] กำลังทดสอบส่งอีเมลผ่าน Azure Logic App{(string.IsNullOrWhiteSpace(testToOverride) ? "" : $" ไปยัง {testToOverride}")}...");
+    var testResult = await emailService.SendTestEmailAsync(testToOverride);
+
+    if (testResult.IsSuccess)
+    {
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"[EMAIL] ส่งอีเมลทดสอบสำเร็จ (HTTP {testResult.StatusCode})");
+        Console.ResetColor();
+        return 0;
+    }
+
+    Console.ForegroundColor = ConsoleColor.Red;
+    Console.WriteLine($"[EMAIL] ส่งอีเมลทดสอบล้มเหลว: {testResult.ErrorMessage}");
+    if (!string.IsNullOrWhiteSpace(testResult.ResponseBody))
+    {
+        Console.WriteLine($"[EMAIL] Response: {testResult.ResponseBody}");
+    }
+    Console.ResetColor();
+    return 1;
+}
 var fileArg = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal) && File.Exists(a));
 var isFileMode = fileArg is not null ||
                  (args.Length == 0 && settings.ExecutionMode.Equals("FromFile", StringComparison.OrdinalIgnoreCase));
@@ -106,15 +195,24 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
     {
         // =====================================================================
         // JOB 1: State "Assigned" -> "Work In Progress" + วันศุกร์ที่ 2 ที่จะถึง
+        //        + ให้ Cursor CLI ช่วย Draft Email และส่งแจ้ง Raised By / Raised For
         // =====================================================================
         if (runJob1)
         {
             var job1Cfg = settings.AutoStartAssignedTasks;
+            var ackEmailCfg = job1Cfg.AcknowledgmentEmail;
             var targetFriday = ServiceNowDateHelper.CalculateNthUpcomingFriday(
                 DateTime.Now,
                 job1Cfg.UpcomingFridayOccurrence,
                 job1Cfg.DefaultDueTime);
             var previewFridayStr = ServiceNowDateHelper.FormatForServiceNow(targetFriday, "yyyy-MM-dd HH:mm:ss");
+
+            CursorEmailDrafterService? cursorDrafter = ackEmailCfg.Enabled
+                ? new CursorEmailDrafterService(ackEmailCfg, settings.LogDirectory)
+                : null;
+            using LogicAppEmailService? job1EmailService = ackEmailCfg.Enabled
+                ? new LogicAppEmailService(settings.EmailNotification)
+                : null;
 
             foreach (var target in activeTargets)
             {
@@ -133,6 +231,11 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                     $" [JOB 1 | {tableName}] ตรวจสอบ state = '{sourceState}' -> '{targetState}'");
                 Console.WriteLine(
                     $"         พร้อมตั้ง {tableName}.{dateFieldName} เป็นวันศุกร์ที่ {job1Cfg.UpcomingFridayOccurrence} ที่จะถึง ({previewFridayStr})");
+                if (ackEmailCfg.Enabled)
+                {
+                    Console.WriteLine(
+                        "         + ให้ Cursor CLI ช่วย Draft Email และส่งแจ้ง Raised By / Raised For อัตโนมัติ");
+                }
                 Console.WriteLine("=========================================================================");
 
                 var assignedTickets = await discoveryService.DiscoverMyAssignedStateTicketsAsync(
@@ -173,10 +276,26 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                         TargetDueDateTime = targetFriday,
                         WorkNotes = string.IsNullOrWhiteSpace(job1Cfg.WorkNotesTemplate)
                             ? null
-                            : job1Cfg.WorkNotesTemplate
+                            : job1Cfg.WorkNotesTemplate,
+                        ExtractNotificationContext = ackEmailCfg.Enabled
                     };
 
-                    results.Add(await updater.UpdateTicketAsync(page, updateItem));
+                    var updateResult = await updater.UpdateTicketAsync(page, updateItem);
+                    results.Add(updateResult);
+
+                    if (ackEmailCfg.Enabled &&
+                        cursorDrafter is not null &&
+                        job1EmailService is not null &&
+                        updateResult.IsSuccess &&
+                        !updateResult.IsSkipped)
+                    {
+                        await DraftAndSendJob1AcknowledgmentEmailAsync(
+                            updateResult,
+                            discovered.ShortDescription,
+                            ackEmailCfg,
+                            cursorDrafter,
+                            job1EmailService);
+                    }
                 }
             }
         }
@@ -322,9 +441,10 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
     }
 }
 
+string? summaryPath = null;
 if (results.Count > 0)
 {
-    await WriteExecutionSummaryAsync(settings.LogDirectory, results);
+    summaryPath = await WriteExecutionSummaryAsync(settings.LogDirectory, results);
 }
 else
 {
@@ -335,7 +455,172 @@ else
     Console.WriteLine("=========================================================================");
 }
 
+if (settings.EmailNotification.Enabled &&
+    (results.Count > 0 || settings.EmailNotification.SendWhenNoTicketsUpdated))
+{
+    using var emailService = new LogicAppEmailService(settings.EmailNotification);
+    Console.WriteLine("[EMAIL] กำลังส่งอีเมลสรุปผลผ่าน Azure Logic App...");
+    var emailResult = await emailService.SendExecutionSummaryAsync(results, summaryPath);
+
+    if (emailResult.IsSuccess)
+    {
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"[EMAIL] ส่งอีเมลสรุปผลสำเร็จ (HTTP {emailResult.StatusCode})");
+        Console.ResetColor();
+    }
+    else
+    {
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"[EMAIL] ส่งอีเมลสรุปผลไม่สำเร็จ: {emailResult.ErrorMessage}");
+        if (!string.IsNullOrWhiteSpace(emailResult.ResponseBody))
+        {
+            Console.WriteLine($"[EMAIL] Response: {emailResult.ResponseBody}");
+        }
+        Console.ResetColor();
+    }
+}
+
 return results.All(r => r.IsSuccess) ? 0 : 1;
+
+static async Task DraftAndSendJob1AcknowledgmentEmailAsync(
+    TicketUpdateResult updateResult,
+    string? discoveredShortDescription,
+    Job1AcknowledgmentEmailSettings ackCfg,
+    CursorEmailDrafterService cursorDrafter,
+    LogicAppEmailService emailService)
+{
+    if (ackCfg.RequireMainTask && updateResult.NotificationContext?.IsMainTask != true)
+    {
+        var reason = updateResult.NotificationContext?.IsMainTask == false
+            ? "Main Task = false"
+            : "ไม่พบฟิลด์ Main Task บนหน้าฟอร์ม";
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine($"[EMAIL]  ข้ามการ Draft/ส่งอีเมลเคส {updateResult.TicketNumber}: เฉพาะ Main Task เท่านั้น ({reason})");
+        Console.ResetColor();
+        return;
+    }
+
+    var draft = await cursorDrafter.DraftAcknowledgmentEmailAsync(updateResult, discoveredShortDescription);
+    updateResult.AcknowledgmentEmailDraftPath = draft.DraftFilePath;
+
+    if (!draft.IsSuccess)
+    {
+        updateResult.AcknowledgmentEmailError = draft.ErrorMessage;
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"[EMAIL]  ไม่สามารถสร้าง Draft Email สำหรับเคส {updateResult.TicketNumber}: {draft.ErrorMessage}");
+        Console.ResetColor();
+        return;
+    }
+
+    updateResult.AcknowledgmentEmailSubject = draft.Subject;
+    if (!string.IsNullOrWhiteSpace(draft.DraftFilePath))
+    {
+        Console.WriteLine($"[DRAFT]  บันทึกสำเนา Draft Email ไว้ที่: {draft.DraftFilePath}");
+    }
+
+    var resolvedTos = ResolveJob1Recipients(updateResult.NotificationContext, ackCfg, out var recipientNote);
+    var resolvedBccs = ResolveJob1Bccs(updateResult.NotificationContext, ackCfg);
+    updateResult.AcknowledgmentEmailTo = resolvedTos;
+    updateResult.AcknowledgmentEmailBcc = string.IsNullOrWhiteSpace(resolvedBccs) ? null : resolvedBccs;
+
+    if (string.IsNullOrWhiteSpace(resolvedTos))
+    {
+        updateResult.AcknowledgmentEmailError =
+            "ไม่พบอีเมลของ Raised By / Raised For และไม่ได้ตั้งค่า OverrideTos หรือ FallbackTos";
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"[EMAIL]  ข้ามการส่งอีเมลเคส {updateResult.TicketNumber}: {updateResult.AcknowledgmentEmailError}");
+        Console.ResetColor();
+        return;
+    }
+
+    var bccLog = string.IsNullOrWhiteSpace(resolvedBccs) ? "" : $" | BCC: {resolvedBccs}";
+    Console.WriteLine($"[EMAIL]  กำลังส่งอีเมลแจ้งรับทราบเคส {updateResult.TicketNumber} ไปยัง: {resolvedTos}{recipientNote}{bccLog}");
+    Console.WriteLine($"[EMAIL]  Subject: {draft.Subject}");
+
+    var sendResult = await emailService.SendEmailAsync(
+        subject: draft.Subject,
+        htmlBody: draft.HtmlBody,
+        tos: resolvedTos,
+        ccs: string.IsNullOrWhiteSpace(ackCfg.Ccs) ? null : ackCfg.Ccs,
+        bccs: string.IsNullOrWhiteSpace(resolvedBccs) ? null : resolvedBccs);
+
+    if (sendResult.IsSuccess)
+    {
+        updateResult.AcknowledgmentEmailSent = true;
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"[EMAIL]  ส่งอีเมลแจ้งรับทราบเคส {updateResult.TicketNumber} สำเร็จ! (HTTP {sendResult.StatusCode})");
+        Console.ResetColor();
+    }
+    else
+    {
+        updateResult.AcknowledgmentEmailError = sendResult.ErrorMessage;
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"[EMAIL]  ส่งอีเมลแจ้งรับทราบเคส {updateResult.TicketNumber} ไม่สำเร็จ: {sendResult.ErrorMessage}");
+        if (!string.IsNullOrWhiteSpace(sendResult.ResponseBody))
+        {
+            Console.WriteLine($"[EMAIL]  Response: {sendResult.ResponseBody}");
+        }
+        Console.ResetColor();
+    }
+}
+
+static string ResolveJob1Recipients(
+    TicketNotificationContext? ctx,
+    Job1AcknowledgmentEmailSettings ackCfg,
+    out string note)
+{
+    if (!string.IsNullOrWhiteSpace(ackCfg.OverrideTos))
+    {
+        note = " (OverrideTos)";
+        return ackCfg.OverrideTos.Trim();
+    }
+
+    var emails = new[] { ctx?.RaisedForEmail, ctx?.RaisedByEmail }
+        .Where(e => !string.IsNullOrWhiteSpace(e))
+        .Select(e => e!.Trim())
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
+    if (emails.Count > 0)
+    {
+        note = "";
+        return string.Join(";", emails);
+    }
+
+    if (!string.IsNullOrWhiteSpace(ackCfg.FallbackTos))
+    {
+        note = " (FallbackTos)";
+        return ackCfg.FallbackTos.Trim();
+    }
+
+    note = "";
+    return "";
+}
+
+static string ResolveJob1Bccs(
+    TicketNotificationContext? ctx,
+    Job1AcknowledgmentEmailSettings ackCfg)
+{
+    var bccList = new List<string>();
+
+    if (ackCfg.BccAssignedTo && !string.IsNullOrWhiteSpace(ctx?.AssignedToEmail))
+    {
+        bccList.Add(ctx.AssignedToEmail.Trim());
+    }
+
+    if (!string.IsNullOrWhiteSpace(ackCfg.Bccs))
+    {
+        var configured = ackCfg.Bccs
+            .Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        bccList.AddRange(configured);
+    }
+
+    return string.Join(
+        ";",
+        bccList
+            .Where(e => !string.IsNullOrWhiteSpace(e))
+            .Distinct(StringComparer.OrdinalIgnoreCase));
+}
 
 static async Task<AppSettings> LoadAppSettingsAsync(string configPath)
 {
@@ -365,7 +650,7 @@ static async Task<AppSettings> LoadAppSettingsAsync(string configPath)
     return loaded;
 }
 
-static async Task WriteExecutionSummaryAsync(string logDirectory, IReadOnlyList<TicketUpdateResult> results)
+static async Task<string> WriteExecutionSummaryAsync(string logDirectory, IReadOnlyList<TicketUpdateResult> results)
 {
     var succeeded = results.Count(r => r.IsSuccess && !r.IsSkipped);
     var skipped = results.Count(r => r.IsSkipped);
@@ -389,4 +674,5 @@ static async Task WriteExecutionSummaryAsync(string logDirectory, IReadOnlyList<
 
     await File.WriteAllTextAsync(summaryPath, summaryJson, Encoding.UTF8);
     Console.WriteLine($"[LOG] บันทึกรายงานสรุปผลไว้ที่: {summaryPath}");
+    return summaryPath;
 }

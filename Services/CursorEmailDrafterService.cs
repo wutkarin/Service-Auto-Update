@@ -1,0 +1,649 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using ServiceNowAutoUpdater.Models;
+
+namespace ServiceNowAutoUpdater.Services;
+
+public sealed class CursorEmailDraftResult
+{
+    public bool IsSuccess { get; init; }
+    public bool UsedFallbackTemplate { get; init; }
+    public string Subject { get; init; } = "";
+    public string HtmlBody { get; init; } = "";
+    public string? DraftFilePath { get; init; }
+    public string? ErrorMessage { get; init; }
+}
+
+/// <summary>
+/// บริการเรียก Cursor CLI (`agent`) แบบ Headless เพื่อช่วย Draft Email ภาษาไทยสุภาพเป็นทางการ
+/// สำหรับแจ้ง Raised By / Raised For ใน Job 1 (Assigned -> Work In Progress)
+/// </summary>
+public sealed class CursorEmailDrafterService
+{
+    private static readonly JsonSerializerOptions CaseInsensitiveJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly Job1AcknowledgmentEmailSettings _settings;
+    private readonly string _logDirectory;
+
+    private sealed class DraftJsonPayload
+    {
+        public string? Subject { get; set; }
+        public string? Html { get; set; }
+    }
+
+    public CursorEmailDrafterService(Job1AcknowledgmentEmailSettings settings, string logDirectory)
+    {
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _logDirectory = string.IsNullOrWhiteSpace(logDirectory) ? "./logs" : logDirectory;
+    }
+
+    public async Task<CursorEmailDraftResult> DraftAcknowledgmentEmailAsync(
+        TicketUpdateResult ticketResult,
+        string? discoveredShortDescription = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(ticketResult);
+
+        var ctx = ticketResult.NotificationContext;
+        var displayCaseNumber = ResolveDisplayCaseNumber(ticketResult);
+        var shortDesc = !string.IsNullOrWhiteSpace(ctx?.ShortDescription)
+            ? ctx.ShortDescription.Trim()
+            : discoveredShortDescription?.Trim();
+        var description = ctx?.Description?.Trim();
+
+        var prompt = BuildPrompt(ticketResult, displayCaseNumber, shortDesc, description);
+
+        string? cliError = null;
+        try
+        {
+            var executablePath = ResolveCursorCliExecutable(_settings.CursorCliPath);
+            Console.WriteLine($"[CURSOR] กำลังให้ Cursor CLI ช่วย Draft Email แจ้งรับทราบเคส {displayCaseNumber} (Task: {ticketResult.TicketNumber})...");
+
+            var (exitCode, stdOut, stdErr) = await RunCursorCliAsync(
+                executablePath,
+                prompt,
+                cancellationToken);
+
+            if (exitCode == 0 && TryExtractDraftJson(stdOut, out var parsed) &&
+                !string.IsNullOrWhiteSpace(parsed.Subject) &&
+                !string.IsNullOrWhiteSpace(parsed.Html))
+            {
+                var normalizedHtml = EnforceTahoma10PtHtml(parsed.Html.Trim());
+                var draftPath = await TrySaveDraftCopyAsync(
+                    displayCaseNumber,
+                    parsed.Subject.Trim(),
+                    normalizedHtml,
+                    usedFallback: false,
+                    cancellationToken);
+
+                return new CursorEmailDraftResult
+                {
+                    IsSuccess = true,
+                    UsedFallbackTemplate = false,
+                    Subject = parsed.Subject.Trim(),
+                    HtmlBody = normalizedHtml,
+                    DraftFilePath = draftPath
+                };
+            }
+
+            var detail = !string.IsNullOrWhiteSpace(stdErr)
+                ? stdErr.Trim()
+                : string.IsNullOrWhiteSpace(stdOut)
+                    ? "(ไม่มีผลลัพธ์จาก Cursor CLI)"
+                    : Truncate(stdOut.Trim(), 400);
+
+            cliError = $"Cursor CLI (exit code {exitCode}) ไม่สามารถสร้าง JSON Draft Email ที่สมบูรณ์ได้: {detail}";
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            cliError = $"Cursor CLI ใช้เวลาเกินกำหนด (Timeout {_settings.CursorTimeoutSeconds} วินาที)";
+        }
+        catch (Exception ex)
+        {
+            cliError = $"ไม่สามารถเรียกใช้งาน Cursor CLI ได้: {ex.Message}";
+        }
+
+        if (_settings.FallbackToTemplateOnError)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[CURSOR] {cliError}");
+            Console.WriteLine($"[CURSOR] ใช้เทมเพลตอีเมลภาษาไทยมาตรฐานแทนสำหรับเคส {displayCaseNumber}");
+            Console.ResetColor();
+
+            var (fallbackSubject, fallbackHtml) = BuildFallbackTemplate(ticketResult, displayCaseNumber, shortDesc, description);
+            var draftPath = await TrySaveDraftCopyAsync(
+                displayCaseNumber,
+                fallbackSubject,
+                fallbackHtml,
+                usedFallback: true,
+                cancellationToken);
+
+            return new CursorEmailDraftResult
+            {
+                IsSuccess = true,
+                UsedFallbackTemplate = true,
+                Subject = fallbackSubject,
+                HtmlBody = fallbackHtml,
+                DraftFilePath = draftPath,
+                ErrorMessage = cliError
+            };
+        }
+
+        return new CursorEmailDraftResult
+        {
+            IsSuccess = false,
+            ErrorMessage = cliError
+        };
+    }
+
+    private static string ResolveDisplayCaseNumber(TicketUpdateResult result) =>
+        !string.IsNullOrWhiteSpace(result.NotificationContext?.IncidentNumber)
+            ? result.NotificationContext.IncidentNumber.Trim()
+            : result.TicketNumber.Trim();
+
+    private string BuildPrompt(TicketUpdateResult result, string displayCaseNumber, string? shortDescription, string? description)
+    {
+        var ctx = result.NotificationContext;
+        var raisedBy = FormatPersonForPrompt(ctx?.RaisedByName, ctx?.RaisedByEmail);
+        var raisedFor = FormatPersonForPrompt(ctx?.RaisedForName, ctx?.RaisedForEmail);
+        var dueDate = string.IsNullOrWhiteSpace(result.DueDate) ? "(ตามกำหนดการของทีม)" : result.DueDate.Trim();
+        var targetState = string.IsNullOrWhiteSpace(result.TargetState) ? "Work In Progress" : result.TargetState.Trim();
+        var safeDesc = string.IsNullOrWhiteSpace(description)
+            ? "(ไม่มีรายละเอียดเพิ่มเติม)"
+            : Truncate(description, 2500);
+        var safeShortDesc = string.IsNullOrWhiteSpace(shortDescription)
+            ? "(ไม่ระบุหัวข้อ)"
+            : shortDescription;
+        var signatureName = ResolveSignatureName(ctx);
+
+        return $$"""
+            คุณคือผู้ช่วยเขียนอีเมลภาษาไทยระดับมืออาชีพสำหรับทีม IT Support
+            กรุณา Draft อีเมลแจ้งรับทราบปัญหา (Acknowledgment Email) ถึงผู้แจ้ง (Raised By) และผู้ใช้งาน/ผู้ได้รับผลกระทบ (Raised For) ด้วยภาษาไทยที่สุภาพ เป็นทางการ กระชับ และชัดเจน
+
+            ข้อมูลเคสจาก ServiceNow:
+            - หมายเลขเคส (Incident): {{displayCaseNumber}}
+            - สถานะปัจจุบัน: {{targetState}}
+            - กำหนดแล้วเสร็จโดยประมาณ (วันศุกร์ที่ 2 ที่จะถึง): {{dueDate}}
+            - Raised By (ผู้แจ้ง): {{raisedBy}}
+            - Raised For (ผู้ใช้งาน/ผู้เกี่ยวข้อง): {{raisedFor}}
+            - Assigned To (ผู้รับผิดชอบเคส): {{signatureName}}
+            - หัวข้อปัญหา (Short Description): {{safeShortDesc}}
+            - รายละเอียดปัญหา (Description):
+            {{safeDesc}}
+
+            ข้อกำหนดของอีเมล:
+            1. ขึ้นต้นคำทักทายอย่างสุภาพโดยอ้างอิงชื่อ Raised For / Raised By (หากมีชื่อ) เช่น "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง")
+            2. แจ้งให้ทราบว่าทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข {{displayCaseNumber}} เรียบร้อยแล้ว ขณะนี้ปรับสถานะเป็น "{{targetState}}" และจะรีบดำเนินการตรวจสอบและแก้ไขโดยเร็วที่สุด (ให้ใช้หมายเลข {{displayCaseNumber}} เสมอ)
+            3. สรุปประเด็นปัญหาจาก Short Description และ Description อย่างกระชับ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
+            4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) พร้อมแจ้งว่าจะอัปเดตความคืบหน้าให้ทราบเพิ่มเติมหากมีข้อมูลหรือดำเนินการเรียบร้อยแล้ว
+            5. ลงท้ายอีเมลทุกครั้งด้วยรูปแบบนี้เท่านั้น (ขึ้นบรรทัดใหม่ระหว่างคำลงท้ายและชื่อ):
+               ขอแสดงความนับถือ
+               {{signatureName}}
+            6. การจัดรูปแบบ HTML (สำคัญมาก — ต้องสวยงาม อ่านง่าย และใช้ใน Outlook ได้ดี):
+               - บังคับฟอนต์ทุกส่วนเป็น font-family: Tahoma, sans-serif; และขนาด font-size: 10pt; เท่านั้น (ห้ามใช้ฟอนต์อื่นหรือขนาดอื่น และไม่ต้องมี <html> หรือ <body> tag)
+               - ต้องใช้ตัวหนา (<strong>) และสีเน้นแบบสุภาพ (เช่น #0f6cbd) เพื่อเน้นข้อมูลสำคัญให้ชัดเจน ได้แก่ หมายเลขเคส ({{displayCaseNumber}}), สถานะ ("{{targetState}}"), หัวข้อรายการต่างๆ และกำหนดแล้วเสร็จโดยประมาณ
+               - จัดส่วนสรุปรายละเอียดเคสให้อยู่ในกล่องเน้นข้อความ (เช่น <div style="background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;">) แสดง หมายเลขเคส, สรุปประเด็นปัญหา และกำหนดแล้วเสร็จโดยประมาณ อย่างเป็นระเบียบ (ไม่ต้องแสดงลิงก์เคสหรือ URL ใดๆ ในอีเมล)
+               - ใช้แท็ก <p> แบ่งย่อหน้าให้ชัดเจน ไม่เขียนติดกันเป็นข้อความธรรมดาด้วย <br> อย่างเดียว
+
+            รูปแบบคำตอบ (สำคัญมาก):
+            ให้ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอธิบายอื่นหรือ Markdown Code Fence ครอบ:
+            {
+              "subject": "หัวข้ออีเมลภาษาไทยที่สุภาพและมีหมายเลขเคส {{displayCaseNumber}}",
+              "html": "<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\"><p>...</p><div style=\"background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;\">...</div><p>ขอแสดงความนับถือ<br/>{{signatureName}}</p></div>"
+            }
+            """;
+    }
+
+    private async Task<(int ExitCode, string StdOut, string StdErr)> RunCursorCliAsync(
+        string executablePath,
+        string prompt,
+        CancellationToken cancellationToken)
+    {
+        var tempPromptFile = Path.Combine(
+            Path.GetTempPath(),
+            $"cursor_email_prompt_{Guid.NewGuid():N}.txt");
+
+        await File.WriteAllTextAsync(tempPromptFile, prompt, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken);
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = executablePath,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                CreateNoWindow = true
+            };
+
+            startInfo.ArgumentList.Add("--prompt-file");
+            startInfo.ArgumentList.Add(tempPromptFile);
+            startInfo.ArgumentList.Add("--output-format");
+            startInfo.ArgumentList.Add("plain");
+            startInfo.ArgumentList.Add("--no-memory");
+            startInfo.ArgumentList.Add("--no-subagents");
+            startInfo.ArgumentList.Add("--disable-web-search");
+
+            if (!string.IsNullOrWhiteSpace(_settings.Model))
+            {
+                startInfo.ArgumentList.Add("--model");
+                startInfo.ArgumentList.Add(_settings.Model.Trim());
+            }
+
+            using var process = new Process { StartInfo = startInfo };
+            if (!process.Start())
+            {
+                throw new InvalidOperationException($"ไม่สามารถเริ่มโปรเซส '{executablePath}' ได้");
+            }
+
+            var timeoutSeconds = Math.Clamp(_settings.CursorTimeoutSeconds, 15, 300);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+            var stdOutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stdErrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillProcess(process);
+                throw;
+            }
+
+            var stdOut = await stdOutTask;
+            var stdErr = await stdErrTask;
+
+            return (process.ExitCode, stdOut, stdErr);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPromptFile))
+                {
+                    File.Delete(tempPromptFile);
+                }
+            }
+            catch
+            {
+                // Ignore temp file cleanup errors
+            }
+        }
+    }
+
+    private static string ResolveCursorCliExecutable(string configuredPath)
+    {
+        var candidate = string.IsNullOrWhiteSpace(configuredPath) ? "agent" : configuredPath.Trim();
+
+        if (File.Exists(candidate))
+        {
+            return candidate;
+        }
+
+        // ค้นหาจาก PATH ปัจจุบัน + User/Machine PATH บน Windows
+        var searchPaths = new List<string>();
+        var currentPath = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(currentPath))
+        {
+            searchPaths.AddRange(currentPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var userPath = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User);
+            if (!string.IsNullOrWhiteSpace(userPath))
+            {
+                searchPaths.AddRange(userPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
+            }
+
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(userProfile))
+            {
+                searchPaths.Add(Path.Combine(userProfile, ".grok", "bin"));
+                searchPaths.Add(Path.Combine(userProfile, ".local", "bin"));
+            }
+        }
+
+        var fileNames = OperatingSystem.IsWindows() && !Path.HasExtension(candidate)
+            ? new[] { $"{candidate}.exe", $"{candidate}.cmd", candidate }
+            : new[] { candidate };
+
+        foreach (var dir in searchPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var name in fileNames)
+            {
+                var fullPath = Path.Combine(dir.Trim(), name);
+                if (File.Exists(fullPath))
+                {
+                    return fullPath;
+                }
+            }
+        }
+
+        return candidate;
+    }
+
+    private static bool TryExtractDraftJson(string rawOutput, out DraftJsonPayload payload)
+    {
+        payload = new DraftJsonPayload();
+        if (string.IsNullOrWhiteSpace(rawOutput))
+        {
+            return false;
+        }
+
+        var trimmed = rawOutput.Trim();
+
+        // 1) ลอง Parse ตรงๆ ก่อน
+        if (TryDeserializeDraft(trimmed, out payload))
+        {
+            return true;
+        }
+
+        // 2) ลองดึงจาก ```json ... ``` หากโมเดลใส่ code fence มา
+        var fenceStart = trimmed.IndexOf("```", StringComparison.Ordinal);
+        if (fenceStart >= 0)
+        {
+            var afterFence = trimmed.IndexOf('\n', fenceStart);
+            var fenceEnd = trimmed.LastIndexOf("```", StringComparison.Ordinal);
+            if (afterFence > fenceStart && fenceEnd > afterFence)
+            {
+                var inner = trimmed[(afterFence + 1)..fenceEnd].Trim();
+                if (TryDeserializeDraft(inner, out payload))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 3) สแกนหา JSON Object ที่สมบูรณ์จากข้อความ (รองรับกรณี CLI พิมพ์ status line นำหน้า)
+        for (var i = 0; i < trimmed.Length; i++)
+        {
+            if (trimmed[i] != '{')
+            {
+                continue;
+            }
+
+            var endIdx = FindMatchingBrace(trimmed, i);
+            if (endIdx <= i)
+            {
+                continue;
+            }
+
+            var slice = trimmed[i..(endIdx + 1)];
+            if (TryDeserializeDraft(slice, out payload))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryDeserializeDraft(string candidateJson, out DraftJsonPayload payload)
+    {
+        payload = new DraftJsonPayload();
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<DraftJsonPayload>(candidateJson, CaseInsensitiveJsonOptions);
+            if (parsed is not null &&
+                !string.IsNullOrWhiteSpace(parsed.Subject) &&
+                !string.IsNullOrWhiteSpace(parsed.Html))
+            {
+                payload = parsed;
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore and try other extraction strategies
+        }
+
+        return false;
+    }
+
+    private static int FindMatchingBrace(string text, int openIndex)
+    {
+        var depth = 0;
+        var inString = false;
+        var escape = false;
+
+        for (var i = openIndex; i < text.Length; i++)
+        {
+            var ch = text[i];
+
+            if (inString)
+            {
+                if (escape)
+                {
+                    escape = false;
+                }
+                else if (ch == '\\')
+                {
+                    escape = true;
+                }
+                else if (ch == '"')
+                {
+                    inString = false;
+                }
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                inString = true;
+            }
+            else if (ch == '{')
+            {
+                depth++;
+            }
+            else if (ch == '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return i;
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    private (string Subject, string Html) BuildFallbackTemplate(
+        TicketUpdateResult result,
+        string displayCaseNumber,
+        string? shortDescription,
+        string? description)
+    {
+        var ctx = result.NotificationContext;
+        var greetingNames = new[] { ctx?.RaisedForName, ctx?.RaisedByName }
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Select(n => n!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var greeting = greetingNames.Count > 0
+            ? $"เรียน คุณ{string.Join(" และ คุณ", greetingNames)}"
+            : "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง";
+
+        var subjectTitle = string.IsNullOrWhiteSpace(shortDescription)
+            ? "แจ้งรับทราบและอยู่ระหว่างดำเนินการตรวจสอบ"
+            : Truncate(shortDescription, 120);
+
+        var subject = $"[{displayCaseNumber}] แจ้งรับทราบปัญหาและดำเนินการตรวจสอบ - {subjectTitle}";
+        var targetState = string.IsNullOrWhiteSpace(result.TargetState) ? "Work In Progress" : result.TargetState.Trim();
+        var dueDate = string.IsNullOrWhiteSpace(result.DueDate) ? "-" : result.DueDate.Trim();
+        var signatureName = ResolveSignatureName(ctx);
+
+        var detailHtml = string.IsNullOrWhiteSpace(description)
+            ? ""
+            : $"<p style=\"margin: 8px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;\"><strong>รายละเอียดเพิ่มเติม:</strong><br/>{WebUtility.HtmlEncode(Truncate(description, 1500)).Replace("\n", "<br/>")}</p>";
+
+        var html = $"""
+            <div style="font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;">
+              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">{WebUtility.HtmlEncode(greeting)}</p>
+              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">ทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> เรียบร้อยแล้ว ขณะนี้ได้ปรับสถานะเป็น <strong>{WebUtility.HtmlEncode(targetState)}</strong> และจะรีบดำเนินการตรวจสอบและแก้ไขให้โดยเร็วที่สุด</p>
+              <div style="background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 12px 16px; margin: 14px 0; font-family: Tahoma, sans-serif; font-size: 10pt;">
+                <p style="margin: 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>หมายเลขเคส:</strong> {WebUtility.HtmlEncode(displayCaseNumber)}</p>
+                <p style="margin: 6px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>หัวข้อปัญหา:</strong> {WebUtility.HtmlEncode(shortDescription ?? "-")}</p>
+                <p style="margin: 6px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>กำหนดแล้วเสร็จโดยประมาณ:</strong> {WebUtility.HtmlEncode(dueDate)}</p>
+                {detailHtml}
+              </div>
+              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">หากมีความคืบหน้าหรือดำเนินการตรวจสอบเรียบร้อยแล้ว ทางทีมจะรีบแจ้งให้ทราบเพิ่มเติมครับ</p>
+              <p style="margin-top: 16px; font-family: Tahoma, sans-serif; font-size: 10pt;">ขอแสดงความนับถือ<br/>{WebUtility.HtmlEncode(signatureName)}</p>
+            </div>
+            """;
+
+        return (subject, html);
+    }
+
+    private string ResolveSignatureName(TicketNotificationContext? ctx)
+    {
+        if (!string.IsNullOrWhiteSpace(ctx?.AssignedToName))
+        {
+            return ctx.AssignedToName.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(_settings.TeamSignature)
+            ? "ทีมสนับสนุนระบบ (IT Support Team)"
+            : _settings.TeamSignature.Trim();
+    }
+
+    private static string EnforceTahoma10PtHtml(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html))
+        {
+            return html;
+        }
+
+        // บังคับแทนที่ font-family และ font-size ที่โมเดลอาจใส่มาให้เป็น Tahoma 10pt ทั้งหมด
+        var normalized = Regex.Replace(
+            html,
+            @"font-family\s*:\s*[^;""']+;",
+            "font-family: Tahoma, sans-serif;",
+            RegexOptions.IgnoreCase);
+
+        normalized = Regex.Replace(
+            normalized,
+            @"font-size\s*:\s*[^;""']+;",
+            "font-size: 10pt;",
+            RegexOptions.IgnoreCase);
+
+        if (normalized.StartsWith("<div", StringComparison.OrdinalIgnoreCase) &&
+            normalized.Contains("font-family: Tahoma", StringComparison.OrdinalIgnoreCase) &&
+            normalized.Contains("font-size: 10pt", StringComparison.OrdinalIgnoreCase))
+        {
+            return normalized;
+        }
+
+        return $"<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\">{normalized}</div>";
+    }
+
+    private async Task<string?> TrySaveDraftCopyAsync(
+        string ticketNumber,
+        string subject,
+        string htmlBody,
+        bool usedFallback,
+        CancellationToken cancellationToken)
+    {
+        if (!_settings.SaveDraftCopy)
+        {
+            return null;
+        }
+
+        try
+        {
+            var draftsDir = Path.Combine(_logDirectory, "email-drafts");
+            Directory.CreateDirectory(draftsDir);
+
+            var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+            var safeTicket = string.Concat(ticketNumber.Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'));
+            if (string.IsNullOrWhiteSpace(safeTicket))
+            {
+                safeTicket = "ticket";
+            }
+
+            var filePath = Path.GetFullPath(Path.Combine(draftsDir, $"{safeTicket}_{timestamp}.html"));
+            var fullHtml = $"""
+                <!DOCTYPE html>
+                <html lang="th">
+                <head>
+                  <meta charset="utf-8" />
+                  <title>{WebUtility.HtmlEncode(subject)}</title>
+                </head>
+                <body style="max-width: 780px; margin: 24px auto; padding: 0 16px;">
+                  <div style="font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 12px; color: #666; border-bottom: 1px solid #ddd; padding-bottom: 8px; margin-bottom: 16px;">
+                    <strong>Subject:</strong> {WebUtility.HtmlEncode(subject)}<br/>
+                    <strong>Source:</strong> {(usedFallback ? "Fallback Template" : "Cursor CLI")}
+                  </div>
+                  {htmlBody}
+                </body>
+                </html>
+                """;
+
+            await File.WriteAllTextAsync(filePath, fullHtml, Encoding.UTF8, cancellationToken);
+            return filePath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string FormatPersonForPrompt(string? name, string? email)
+    {
+        if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(email))
+        {
+            return "(ไม่ระบุ)";
+        }
+
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            return name!.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return email.Trim();
+        }
+
+        return $"{name.Trim()} ({email.Trim()})";
+    }
+
+    private static string Truncate(string text, int maxLength)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= maxLength)
+        {
+            return text;
+        }
+
+        return text[..maxLength] + "...";
+    }
+
+    private static void TryKillProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            // Ignore kill errors
+        }
+    }
+}

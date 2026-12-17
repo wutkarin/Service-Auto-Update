@@ -17,6 +17,26 @@ public sealed class TicketUpdateItem
     /// เปิดโหมดอ่านคำสั่ง [Resolved] / [Cancel] จากฟิลด์ close_notes เพื่อกดปุ่มปิดหรือยกเลิกเคสอัตโนมัติ
     /// </summary>
     public bool ProcessCloseNotesDirective { get; init; }
+
+    /// <summary>
+    /// ดึงข้อมูลรายละเอียดเคส (Short Description, Description, Raised By, Raised For และอีเมล) เพื่อใช้ Draft Email แจ้งรับทราบปัญหา
+    /// </summary>
+    public bool ExtractNotificationContext { get; init; }
+}
+
+public sealed class TicketNotificationContext
+{
+    public bool? IsMainTask { get; init; }
+    public string? IncidentNumber { get; init; }
+    public string? ShortDescription { get; init; }
+    public string? Description { get; init; }
+    public string? RaisedByName { get; init; }
+    public string? RaisedByEmail { get; init; }
+    public string? RaisedForName { get; init; }
+    public string? RaisedForEmail { get; init; }
+    public string? AssignedToName { get; init; }
+    public string? AssignedToEmail { get; init; }
+    public string? TicketUrl { get; init; }
 }
 
 public sealed class DiscoveredTicketSummary
@@ -43,5 +63,12 @@ public sealed class TicketUpdateResult
     public bool IsSkipped { get; init; }
     public string? ErrorMessage { get; init; }
     public string? ScreenshotPath { get; init; }
+    public TicketNotificationContext? NotificationContext { get; init; }
+    public bool AcknowledgmentEmailSent { get; set; }
+    public string? AcknowledgmentEmailTo { get; set; }
+    public string? AcknowledgmentEmailBcc { get; set; }
+    public string? AcknowledgmentEmailSubject { get; set; }
+    public string? AcknowledgmentEmailDraftPath { get; set; }
+    public string? AcknowledgmentEmailError { get; set; }
     public DateTimeOffset ProcessedAt { get; init; } = DateTimeOffset.Now;
 }

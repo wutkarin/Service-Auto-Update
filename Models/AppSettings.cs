@@ -47,6 +47,11 @@ public sealed class AppSettings
     /// </summary>
     public AutoExtendDueSoonSettings AutoExtendDueSoon { get; set; } = new();
 
+    /// <summary>
+    /// ตั้งค่าการส่งอีเมลผ่าน Azure Logic App (HTTP Request Trigger -> Office 365 Send an email V2)
+    /// </summary>
+    public EmailNotificationSettings EmailNotification { get; set; } = new();
+
     public string UserDataDir { get; set; } = "./playwright-profile";
 
     public string LogDirectory { get; set; } = "./logs";
@@ -120,6 +125,117 @@ public sealed class AutoStartAssignedTasksSettings
 
     public string? WorkNotesTemplate { get; set; } = "";
     public string? CustomEncodedQuery { get; set; } = "";
+
+    /// <summary>
+    /// ตั้งค่าการให้ Cursor CLI ช่วย Draft Email และส่งแจ้ง Raised By / Raised For อัตโนมัติหลัง Job 1 รับงานสำเร็จ
+    /// </summary>
+    public Job1AcknowledgmentEmailSettings AcknowledgmentEmail { get; set; } = new();
+}
+
+public sealed class Job1AcknowledgmentEmailSettings
+{
+    /// <summary>
+    /// เปิด/ปิดการให้ Cursor CLI ช่วย Draft Email และส่งผ่าน LogicAppEmailService หลัง Job 1 อัปเดตเคสสำเร็จ
+    /// </summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// ชื่อคำสั่งหรือพาธของ Cursor CLI (ค่าเริ่มต้น "agent")
+    /// </summary>
+    public string CursorCliPath { get; set; } = "agent";
+
+    /// <summary>
+    /// ระบุโมเดลที่ต้องการให้ Cursor CLI ใช้ (เว้นว่างเพื่อใช้ค่าเริ่มต้นของ Cursor)
+    /// </summary>
+    public string? Model { get; set; } = "";
+
+    /// <summary>
+    /// ระยะเวลา Timeout สำหรับรอ Cursor CLI สร้าง Draft Email (วินาที)
+    /// </summary>
+    public int CursorTimeoutSeconds { get; set; } = 90;
+
+    /// <summary>
+    /// หาก Cursor CLI ล้มเหลวหรือ Timeout ให้ใช้เทมเพลตภาษาไทยมาตรฐานแทนหรือไม่
+    /// </summary>
+    public bool FallbackToTemplateOnError { get; set; } = true;
+
+    /// <summary>
+    /// บันทึกสำเนา Draft Email ลงโฟลเดอร์ logs/email-drafts ไว้ตรวจสอบย้อนหลังหรือไม่
+    /// </summary>
+    public bool SaveDraftCopy { get; set; } = true;
+
+    /// <summary>
+    /// ชื่อทีม/ผู้ส่งที่ใช้ลงท้ายในอีเมล
+    /// </summary>
+    public string TeamSignature { get; set; } = "ทีมสนับสนุนระบบ (IT Support Team)";
+
+    /// <summary>
+    /// ส่งอีเมลเฉพาะเคสที่ติ๊ก Checkbox "Main Task" เป็น true เท่านั้น
+    /// </summary>
+    public bool RequireMainTask { get; set; } = true;
+
+    /// <summary>
+    /// รายชื่อฟิลด์ Checkbox "Main Task" บนฟอร์ม ServiceNow (หากไม่พบจะค้นหาจาก Label "Main Task" อัตโนมัติ)
+    /// </summary>
+    public List<string> MainTaskFieldNames { get; set; } =
+    [
+        "u_main_task",
+        "main_task"
+    ];
+
+    /// <summary>
+    /// รายชื่อฟิลด์บนฟอร์ม ServiceNow ที่ใช้ค้นหา "Raised By" (ระบบจะค้นหาจาก Label "Raised By" บนหน้าฟอร์มก่อนเป็นอันดับแรก)
+    /// </summary>
+    public List<string> RaisedByFieldNames { get; set; } =
+    [
+        "u_raised_by",
+        "incident.u_raised_by",
+        "incident.opened_by",
+        "request_item.u_raised_by",
+        "request_item.opened_by",
+        "request.opened_by",
+        "opened_by"
+    ];
+
+    /// <summary>
+    /// รายชื่อฟิลด์บนฟอร์ม ServiceNow ที่ใช้ค้นหา "Raised For" (ระบบจะค้นหาจาก Label "Raised For" บนหน้าฟอร์มก่อนเป็นอันดับแรก)
+    /// </summary>
+    public List<string> RaisedForFieldNames { get; set; } =
+    [
+        "u_raised_for",
+        "incident.u_raised_for",
+        "incident.caller_id",
+        "request_item.u_raised_for",
+        "request_item.requested_for",
+        "request.requested_for",
+        "requested_for",
+        "caller_id"
+    ];
+
+    /// <summary>
+    /// อีเมล CC เพิ่มเติม (คั่นด้วย ;)
+    /// </summary>
+    public string Ccs { get; set; } = "";
+
+    /// <summary>
+    /// เพิ่มอีเมลของ Assigned To เข้าช่อง BCC โดยอัตโนมัติ
+    /// </summary>
+    public bool BccAssignedTo { get; set; } = true;
+
+    /// <summary>
+    /// อีเมล BCC เพิ่มเติม (คั่นด้วย ;)
+    /// </summary>
+    public string Bccs { get; set; } = "";
+
+    /// <summary>
+    /// (สำหรับทดสอบ) หากระบุค่าไว้ จะส่งอีเมลไปยังที่อยู่นี้แทน Raised By / Raised For จริง
+    /// </summary>
+    public string OverrideTos { get; set; } = "";
+
+    /// <summary>
+    /// อีเมลสำรองกรณีไม่สามารถดึงอีเมลของ Raised By / Raised For จาก ServiceNow ได้
+    /// </summary>
+    public string FallbackTos { get; set; } = "";
 }
 
 public sealed class AutoCloseStaleUatTasksSettings
@@ -198,4 +314,57 @@ public sealed class AutoExtendDueSoonSettings
     public bool RequireConfirmation { get; set; } = false;
     public string? WorkNotesTemplate { get; set; } = "";
     public string? CustomEncodedQuery { get; set; } = "";
+}
+
+public sealed class EmailNotificationSettings
+{
+    /// <summary>
+    /// เปิด/ปิดการส่งอีเมลแจ้งเตือนหลังทำงานเสร็จ
+    /// </summary>
+    public bool Enabled { get; set; } = false;
+
+    /// <summary>
+    /// HTTP POST URL ของ Azure Logic App Trigger (คัดลอกจากหน้า Logic App Designer -> HTTP Trigger)
+    /// </summary>
+    public string LogicAppUrl { get; set; } = "";
+
+    /// <summary>
+    /// อีเมลผู้ส่ง (ถ้ามี)
+    /// </summary>
+    public string From { get; set; } = "";
+
+    /// <summary>
+    /// อีเมลผู้รับหลัก คั่นหลายอีเมลด้วยเครื่องหมาย ; (เช่น "a@company.com;b@company.com")
+    /// </summary>
+    public string Tos { get; set; } = "";
+
+    /// <summary>
+    /// อีเมลผู้รับสำเนา (CC) คั่นด้วย ;
+    /// </summary>
+    public string Ccs { get; set; } = "";
+
+    /// <summary>
+    /// อีเมลผู้รับสำเนาลับ (BCC) คั่นด้วย ;
+    /// </summary>
+    public string Bccs { get; set; } = "";
+
+    /// <summary>
+    /// คำนำหน้าหัวข้ออีเมล
+    /// </summary>
+    public string SubjectPrefix { get; set; } = "[ServiceNow Auto-Updater]";
+
+    /// <summary>
+    /// ส่งอีเมลแม้จะไม่มีรายการเคสที่ถูกอัปเดตในรอบนั้นหรือไม่
+    /// </summary>
+    public bool SendWhenNoTicketsUpdated { get; set; } = false;
+
+    /// <summary>
+    /// แนบไฟล์ summary_*.json ไปกับอีเมลด้วยหรือไม่
+    /// </summary>
+    public bool AttachSummaryJson { get; set; } = false;
+
+    /// <summary>
+    /// ระยะเวลา Timeout สำหรับยิง HTTP ไปยัง Logic App (วินาที)
+    /// </summary>
+    public int TimeoutSeconds { get; set; } = 30;
 }

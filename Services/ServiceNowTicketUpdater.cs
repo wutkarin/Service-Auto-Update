@@ -136,6 +136,17 @@ public sealed class ServiceNowTicketUpdater
                     previousState);
             }
 
+            // ดึงข้อมูลรายละเอียดเคส (Short Description, Description, Raised By, Raised For และอีเมล) ก่อนกดบันทึก
+            TicketNotificationContext? notificationContext = null;
+            if (item.ExtractNotificationContext)
+            {
+                notificationContext = await TryExtractNotificationContextAsync(
+                    formFrame,
+                    tableName,
+                    targetUrl,
+                    ticketNumber);
+            }
+
             // 1) จัดการฟิลด์วันที่เป้าหมาย (เช่น incident_task.due_date หรือ sc_task.u_estimated_delivery)
             var dateWasModified = false;
             if (item.TargetDueDateTime.HasValue)
@@ -260,6 +271,7 @@ public sealed class ServiceNowTicketUpdater
                 AppliedAction = submitActionLabel,
                 PreviousDueDate = previousDateValue,
                 DueDate = appliedDateValue,
+                NotificationContext = notificationContext,
                 IsSuccess = true
             };
         }
@@ -694,6 +706,514 @@ public sealed class ServiceNowTicketUpdater
                     $"เลขเคสที่โหลดขึ้นมา '{loadedNumber}' ไม่ตรงกับเคสที่ต้องการ '{ticketNumber}'");
             }
         }
+    }
+
+    private async Task<TicketNotificationContext?> TryExtractNotificationContextAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string targetUrl,
+        string ticketNumber)
+    {
+        try
+        {
+            var ackCfg = _settings.AutoStartAssignedTasks.AcknowledgmentEmail;
+            var args = new
+            {
+                tableName,
+                mainTaskFields = ackCfg.MainTaskFieldNames,
+                raisedByFields = ackCfg.RaisedByFieldNames,
+                raisedForFields = ackCfg.RaisedForFieldNames
+            };
+
+            var json = await formFrame.Locator("body").EvaluateAsync<string>(
+                @"async (bodyEl, cfg) => {
+                    const doc = bodyEl.ownerDocument;
+                    const win = doc.defaultView;
+                    const tbl = cfg.tableName;
+
+                    const isEmail = (v) => typeof v === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim());
+                    const isSysId = (v) => typeof v === 'string' && /^[0-9a-f]{32}$/i.test(v.trim());
+
+                    const readTextField = (fieldNames) => {
+                        for (const rawName of fieldNames) {
+                            const f = (rawName || '').trim();
+                            if (!f) continue;
+
+                            const candidates = [
+                                `${tbl}.${f}`,
+                                `sys_readonly.${tbl}.${f}`,
+                                f
+                            ];
+                            for (const id of candidates) {
+                                const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                                if (el) {
+                                    const val = (el.value ?? el.textContent ?? '').trim();
+                                    if (val) return val;
+                                }
+                            }
+
+                            try {
+                                if (win?.g_form && typeof win.g_form.getValue === 'function') {
+                                    const gVal = String(win.g_form.getValue(f) || '').trim();
+                                    if (gVal) return gVal;
+                                }
+                            } catch {}
+                        }
+                        return null;
+                    };
+
+                    const readPersonByFieldNames = (fieldNames) => {
+                        for (const rawName of fieldNames || []) {
+                            const f = (rawName || '').trim();
+                            if (!f) continue;
+
+                            let displayName = '';
+                            let rawVal = '';
+
+                            const displayIds = [
+                                `sys_display.${tbl}.${f}`,
+                                `sys_display.${f}`,
+                                `sys_readonly.${tbl}.${f}`,
+                                `${tbl}.${f}_label`
+                            ];
+                            for (const id of displayIds) {
+                                const el = doc.getElementById(id);
+                                if (el) {
+                                    const v = (el.value ?? el.textContent ?? '').trim();
+                                    if (v) { displayName = v; break; }
+                                }
+                            }
+
+                            if (!displayName) {
+                                try {
+                                    if (win?.g_form && typeof win.g_form.getDisplayBox === 'function') {
+                                        const box = win.g_form.getDisplayBox(f);
+                                        if (box && box.value && box.value.trim()) {
+                                            displayName = box.value.trim();
+                                        }
+                                    }
+                                } catch {}
+                            }
+
+                            const valueIds = [
+                                `${tbl}.${f}`,
+                                `sys_original.${tbl}.${f}`,
+                                f
+                            ];
+                            for (const id of valueIds) {
+                                const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                                if (el && typeof el.value === 'string' && el.value.trim()) {
+                                    rawVal = el.value.trim();
+                                    break;
+                                }
+                            }
+
+                            if (!rawVal) {
+                                try {
+                                    if (win?.g_form && typeof win.g_form.getValue === 'function') {
+                                        const gVal = String(win.g_form.getValue(f) || '').trim();
+                                        if (gVal) rawVal = gVal;
+                                    }
+                                } catch {}
+                            }
+
+                            if (displayName || rawVal) {
+                                return {
+                                    name: displayName || (isSysId(rawVal) ? null : rawVal),
+                                    sysId: isSysId(rawVal) ? rawVal : null,
+                                    email: isEmail(rawVal) ? rawVal : (isEmail(displayName) ? displayName : null)
+                                };
+                            }
+                        }
+                        return null;
+                    };
+
+                    const readPersonByLabel = (labelKeywords) => {
+                        const labels = Array.from(doc.querySelectorAll('label, .label-text'));
+                        for (const keyword of labelKeywords) {
+                            const kw = keyword.toLowerCase();
+                            const matched = labels.find(l => {
+                                const text = (l.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                                return text === kw || text.endsWith(' ' + kw) || text.startsWith(kw + ' ');
+                            });
+                            if (!matched) continue;
+
+                            const labelEl = matched.closest('label') || matched;
+                            const forAttr = labelEl.getAttribute('for') || '';
+                            let displayName = '';
+                            let rawVal = '';
+
+                            if (forAttr) {
+                                const target = doc.getElementById(forAttr);
+                                if (target) {
+                                    const v = (target.value ?? target.textContent ?? '').trim();
+                                    if (forAttr.startsWith('sys_display.')) {
+                                        displayName = v;
+                                        const hiddenId = forAttr.substring('sys_display.'.length);
+                                        const hiddenEl = doc.getElementById(hiddenId);
+                                        if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
+                                    } else if (forAttr.startsWith('sys_readonly.')) {
+                                        displayName = v;
+                                        const hiddenId = forAttr.substring('sys_readonly.'.length);
+                                        const hiddenEl = doc.getElementById(hiddenId);
+                                        if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
+                                    } else {
+                                        rawVal = v;
+                                        const dispEl = doc.getElementById(`sys_display.${forAttr}`);
+                                        if (dispEl && dispEl.value) displayName = dispEl.value.trim();
+                                    }
+                                }
+                            }
+
+                            if (!displayName && !rawVal) {
+                                const group = labelEl.closest('.form-group, tr');
+                                if (group) {
+                                    const dispInput = group.querySelector(""input[id^='sys_display.']"");
+                                    if (dispInput && dispInput.value) {
+                                        displayName = dispInput.value.trim();
+                                        const hiddenId = dispInput.id.substring('sys_display.'.length);
+                                        const hiddenEl = doc.getElementById(hiddenId);
+                                        if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
+                                    } else {
+                                        const txtInput = group.querySelector(""input[type='text'], input:not([type='hidden'])"");
+                                        if (txtInput && txtInput.value) displayName = txtInput.value.trim();
+                                    }
+                                }
+                            }
+
+                            if (displayName || rawVal) {
+                                return {
+                                    name: displayName || (isSysId(rawVal) ? null : rawVal),
+                                    sysId: isSysId(rawVal) ? rawVal : null,
+                                    email: isEmail(rawVal) ? rawVal : (isEmail(displayName) ? displayName : null)
+                                };
+                            }
+                        }
+                        return null;
+                    };
+
+                    const resolveUserEmail = async (person) => {
+                        if (!person || person.email) return person;
+                        const token = win?.g_ck || win?.parent?.g_ck || '';
+                        const headers = { 'Accept': 'application/json' };
+                        if (token) headers['X-UserToken'] = token;
+
+                        try {
+                            if (person.sysId) {
+                                const res = await win.fetch(
+                                    `/api/now/table/sys_user/${encodeURIComponent(person.sysId)}?sysparm_fields=name,email`,
+                                    { headers, credentials: 'same-origin' });
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    const rec = data?.result;
+                                    if (rec) {
+                                        if (!person.name && rec.name) person.name = String(rec.name).trim();
+                                        if (rec.email && isEmail(String(rec.email))) {
+                                            person.email = String(rec.email).trim();
+                                            return person;
+                                        }
+                                    }
+                                }
+
+                                const res2 = await win.fetch(
+                                    `/sys_user.do?JSONv2&sysparm_query=sys_id=${encodeURIComponent(person.sysId)}`,
+                                    { headers, credentials: 'same-origin' });
+                                if (res2.ok) {
+                                    const data2 = await res2.json();
+                                    const rec2 = data2?.records?.[0];
+                                    if (rec2) {
+                                        if (!person.name && rec2.name) person.name = String(rec2.name).trim();
+                                        if (rec2.email && isEmail(String(rec2.email))) {
+                                            person.email = String(rec2.email).trim();
+                                            return person;
+                                        }
+                                    }
+                                }
+                            } else if (person.name) {
+                                const q = encodeURIComponent(`name=${person.name}`);
+                                const res = await win.fetch(
+                                    `/api/now/table/sys_user?sysparm_query=${q}&sysparm_fields=name,email&sysparm_limit=1`,
+                                    { headers, credentials: 'same-origin' });
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    const rec = data?.result?.[0];
+                                    if (rec?.email && isEmail(String(rec.email))) {
+                                        person.email = String(rec.email).trim();
+                                        return person;
+                                    }
+                                }
+                            }
+                        } catch {}
+
+                        return person;
+                    };
+
+                    const resolveIncidentNumber = async () => {
+                        const incFields = ['incident', 'parent'];
+                        let incSysId = null;
+
+                        for (const f of incFields) {
+                            const dispIds = [
+                                `sys_display.${tbl}.${f}`,
+                                `sys_display.${f}`,
+                                `sys_readonly.${tbl}.${f}`
+                            ];
+                            for (const id of dispIds) {
+                                const el = doc.getElementById(id);
+                                const v = (el?.value ?? el?.textContent ?? '').trim();
+                                if (v && (f === 'incident' || /^INC\d+/i.test(v))) {
+                                    return v;
+                                }
+                            }
+
+                            try {
+                                if (win?.g_form && typeof win.g_form.getDisplayBox === 'function') {
+                                    const box = win.g_form.getDisplayBox(f);
+                                    const v = (box?.value || '').trim();
+                                    if (v && (f === 'incident' || /^INC\d+/i.test(v))) {
+                                        return v;
+                                    }
+                                }
+                            } catch {}
+
+                            if (f === 'incident' && !incSysId) {
+                                const valEl = doc.getElementById(`${tbl}.${f}`) || doc.getElementById(`sys_original.${tbl}.${f}`);
+                                const raw = (valEl?.value || '').trim();
+                                if (isSysId(raw)) incSysId = raw;
+                                else if (raw && /^INC\d+/i.test(raw)) return raw;
+                            }
+                        }
+
+                        // Fallback: หาจาก Label 'Incident' บนหน้าฟอร์ม
+                        const labels = Array.from(doc.querySelectorAll('label, .label-text'));
+                        const incLabel = labels.find(l => (l.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() === 'incident');
+                        if (incLabel) {
+                            const group = (incLabel.closest('label') || incLabel).closest('.form-group, tr');
+                            const disp = group?.querySelector(""input[id^='sys_display.'], input[type='text']"");
+                            const v = (disp?.value || '').trim();
+                            if (v) return v;
+                        }
+
+                        if (incSysId) {
+                            const token = win?.g_ck || win?.parent?.g_ck || '';
+                            const headers = { 'Accept': 'application/json' };
+                            if (token) headers['X-UserToken'] = token;
+                            try {
+                                const res = await win.fetch(
+                                    `/api/now/table/incident/${encodeURIComponent(incSysId)}?sysparm_fields=number`,
+                                    { headers, credentials: 'same-origin' });
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    const num = data?.result?.number;
+                                    if (num) return String(num).trim();
+                                }
+                            } catch {}
+                        }
+
+                        return null;
+                    };
+
+                    const readMainTaskCheckbox = (fieldNames) => {
+                        const parseBool = (val) => {
+                            if (typeof val === 'boolean') return val;
+                            if (typeof val === 'string') {
+                                const v = val.trim().toLowerCase();
+                                if (v === 'true' || v === '1' || v === 'yes') return true;
+                                if (v === 'false' || v === '0' || v === 'no') return false;
+                            }
+                            return null;
+                        };
+
+                        for (const rawName of fieldNames || []) {
+                            const f = (rawName || '').trim();
+                            if (!f) continue;
+
+                            // ServiceNow checkbox DOM: ni.<table>.<field> (visible checkbox), <table>.<field> (hidden true/false)
+                            const cbIds = [
+                                `ni.${tbl}.${f}`,
+                                `ni.${f}`,
+                                `sys_readonly.ni.${tbl}.${f}`
+                            ];
+                            for (const id of cbIds) {
+                                const cb = doc.getElementById(id);
+                                if (cb && cb.type === 'checkbox') {
+                                    return Boolean(cb.checked);
+                                }
+                            }
+
+                            const valIds = [
+                                `${tbl}.${f}`,
+                                `sys_readonly.${tbl}.${f}`,
+                                `sys_original.${tbl}.${f}`,
+                                f
+                            ];
+                            for (const id of valIds) {
+                                const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                                if (!el) continue;
+                                if (el.type === 'checkbox') return Boolean(el.checked);
+                                const parsed = parseBool(el.value);
+                                if (parsed !== null) return parsed;
+                            }
+
+                            try {
+                                if (win?.g_form) {
+                                    if (typeof win.g_form.getBooleanValue === 'function' && win.g_form.hasField?.(f)) {
+                                        return Boolean(win.g_form.getBooleanValue(f));
+                                    }
+                                    if (typeof win.g_form.getValue === 'function') {
+                                        const parsed = parseBool(String(win.g_form.getValue(f) || ''));
+                                        if (parsed !== null) return parsed;
+                                    }
+                                }
+                            } catch {}
+                        }
+
+                        // Fallback: ค้นหาจาก Label 'Main Task' บนหน้าฟอร์ม
+                        const labels = Array.from(doc.querySelectorAll('label, .label-text'));
+                        const matched = labels.find(l => {
+                            const text = (l.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            return text === 'main task' || text.endsWith(' main task') || text.startsWith('main task ');
+                        });
+                        if (matched) {
+                            const labelEl = matched.closest('label') || matched;
+                            const forAttr = labelEl.getAttribute('for') || '';
+                            if (forAttr) {
+                                const target = doc.getElementById(forAttr);
+                                if (target) {
+                                    if (target.type === 'checkbox') return Boolean(target.checked);
+                                    const parsed = parseBool(target.value);
+                                    if (parsed !== null) return parsed;
+                                }
+                            }
+                            const group = labelEl.closest('.form-group, tr');
+                            if (group) {
+                                const cb = group.querySelector(""input[type='checkbox']"");
+                                if (cb) return Boolean(cb.checked);
+                                const hidden = group.querySelector(""input[type='hidden']"");
+                                if (hidden) {
+                                    const parsed = parseBool(hidden.value);
+                                    if (parsed !== null) return parsed;
+                                }
+                            }
+                        }
+
+                        return null;
+                    };
+
+                    const isMainTask = readMainTaskCheckbox(cfg.mainTaskFields);
+                    const incidentNumber = await resolveIncidentNumber();
+                    const shortDescription = readTextField([
+                        'short_description',
+                        'incident.short_description',
+                        'request_item.short_description',
+                        'parent.short_description'
+                    ]);
+                    const description = readTextField([
+                        'description',
+                        'incident.description',
+                        'request_item.description',
+                        'parent.description'
+                    ]);
+
+                    // ให้ความสำคัญกับ Label 'Raised By' / 'Raised For' บนหน้าฟอร์มก่อน เพื่อไม่ให้ไปดึง opened_by ของ Task มาผิด
+                    let raisedBy = readPersonByLabel(['raised by'])
+                        || readPersonByFieldNames(cfg.raisedByFields)
+                        || readPersonByLabel(['opened by']);
+                    let raisedFor = readPersonByLabel(['raised for'])
+                        || readPersonByFieldNames(cfg.raisedForFields)
+                        || readPersonByLabel(['requested for', 'caller']);
+                    let assignedTo = readPersonByFieldNames(['assigned_to'])
+                        || readPersonByLabel(['assigned to']);
+
+                    raisedBy = await resolveUserEmail(raisedBy);
+                    raisedFor = await resolveUserEmail(raisedFor);
+                    assignedTo = await resolveUserEmail(assignedTo);
+
+                    return JSON.stringify({
+                        IsMainTask: isMainTask,
+                        IncidentNumber: incidentNumber,
+                        ShortDescription: shortDescription,
+                        Description: description,
+                        RaisedByName: raisedBy?.name || null,
+                        RaisedByEmail: raisedBy?.email || null,
+                        RaisedForName: raisedFor?.name || null,
+                        RaisedForEmail: raisedFor?.email || null,
+                        AssignedToName: assignedTo?.name || null,
+                        AssignedToEmail: assignedTo?.email || null
+                    });
+                }",
+                args);
+
+            var parsed = JsonSerializer.Deserialize<TicketNotificationContext>(json);
+            if (parsed is null)
+            {
+                return null;
+            }
+
+            var resolvedTicketUrl = !string.IsNullOrWhiteSpace(parsed.IncidentNumber)
+                ? ServiceNowRouteHelper.BuildTicketDirectUrl(
+                    _settings.ServiceNowBaseUrl,
+                    "incident",
+                    parsed.IncidentNumber.Trim())
+                : targetUrl;
+
+            var context = new TicketNotificationContext
+            {
+                IsMainTask = parsed.IsMainTask,
+                IncidentNumber = parsed.IncidentNumber?.Trim(),
+                ShortDescription = parsed.ShortDescription,
+                Description = parsed.Description,
+                RaisedByName = parsed.RaisedByName,
+                RaisedByEmail = parsed.RaisedByEmail,
+                RaisedForName = parsed.RaisedForName,
+                RaisedForEmail = parsed.RaisedForEmail,
+                AssignedToName = parsed.AssignedToName,
+                AssignedToEmail = parsed.AssignedToEmail,
+                TicketUrl = resolvedTicketUrl
+            };
+
+            var incInfo = string.IsNullOrWhiteSpace(context.IncidentNumber)
+                ? ""
+                : $" | Incident: {context.IncidentNumber}";
+            var mainTaskInfo = context.IsMainTask switch
+            {
+                true => " | Main Task: ใช่",
+                false => " | Main Task: ไม่ใช่",
+                null => " | Main Task: ไม่พบฟิลด์"
+            };
+
+            Console.WriteLine(
+                $"[DETAIL] ข้อมูลเคส {ticketNumber}{incInfo}{mainTaskInfo} | Raised By: {FormatPersonLog(context.RaisedByName, context.RaisedByEmail)} | Raised For: {FormatPersonLog(context.RaisedForName, context.RaisedForEmail)} | Assigned To: {FormatPersonLog(context.AssignedToName, context.AssignedToEmail)}");
+
+            return context;
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[WARN]   ไม่สามารถดึงข้อมูล Raised By / Raised For ของเคส {ticketNumber}: {ex.Message}");
+            Console.ResetColor();
+            return null;
+        }
+    }
+
+    private static string FormatPersonLog(string? name, string? email)
+    {
+        if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(email))
+        {
+            return "(ไม่พบข้อมูล)";
+        }
+
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            return name!.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return email.Trim();
+        }
+
+        return $"{name.Trim()} <{email.Trim()}>";
     }
 
     private static async Task<string?> ReadCurrentStateDisplayAsync(IFrameLocator formFrame, string tableName)
