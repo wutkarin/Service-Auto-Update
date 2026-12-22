@@ -612,6 +612,17 @@ public sealed class ServiceNowTicketUpdater
 
         if (string.Equals(finalState?.Trim(), uatCfg.UatState.Trim(), StringComparison.OrdinalIgnoreCase))
         {
+            // กรณีฟอร์มปัจจุบันยังเป็น DOM เก่าก่อน Server Commit -> บังคับโหลดหน้าเคสใหม่จากเซิร์ฟเวอร์เพื่อยืนยันอีกครั้ง
+            Console.WriteLine(
+                $"[VERIFY] สถานะบนหน้าฟอร์มยังแสดง '{finalState}' -> กำลังโหลดหน้าเคส {ticketNumber} ใหม่เพื่อตรวจสอบค่าล่าสุดจากระบบ...");
+            await Task.Delay(1500);
+            verifyFrame = await NavigateToTicketFormAsync(page, targetUrl);
+            await VerifyTicketRecordLoadedAsync(verifyFrame, ticketNumber, tableName);
+            finalState = await ReadCurrentStateDisplayAsync(verifyFrame, tableName);
+        }
+
+        if (string.Equals(finalState?.Trim(), uatCfg.UatState.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
             throw new InvalidOperationException(
                 $"กดปุ่ม '{displayBtnName}' แล้วแต่สถานะของเคส {ticketNumber} ยังคงค้างอยู่ที่ '{finalState}' (อาจมีฟิลด์บังคับอื่นที่ยังไม่ได้กรอก)");
         }
@@ -2294,6 +2305,23 @@ public sealed class ServiceNowTicketUpdater
         if (!string.IsNullOrWhiteSpace(expectedState))
         {
             var actualState = await ReadCurrentStateDisplayAsync(formFrame, tableName);
+
+            // หากค่าที่อ่านได้ยังไม่ตรงกับ expectedState อาจเกิดจากฟอร์มปัจจุบันยังเป็น DOM เดิมก่อน Server Commit
+            // หรือยังโหลดซ้ำไม่เสร็จ -> บังคับโหลดหน้าเคสใหม่จากเซิร์ฟเวอร์เพื่อยืนยันค่าจริงอีกครั้ง (สูงสุด 2 รอบ)
+            const int maxVerifyReloads = 2;
+            for (var attempt = 1;
+                 attempt <= maxVerifyReloads &&
+                 !string.Equals(actualState?.Trim(), expectedState.Trim(), StringComparison.OrdinalIgnoreCase);
+                 attempt++)
+            {
+                Console.WriteLine(
+                    $"[VERIFY] ค่า {tableName}.state บนหน้าฟอร์มยังเป็น '{actualState ?? "(ว่าง)"}' -> โหลดหน้าเคส {ticketNumber} ใหม่จากเซิร์ฟเวอร์เพื่อยืนยันอีกครั้ง ({attempt}/{maxVerifyReloads})...");
+                await Task.Delay(1500);
+                formFrame = await NavigateToTicketFormAsync(page, targetUrl);
+                await VerifyTicketRecordLoadedAsync(formFrame, ticketNumber, tableName);
+                actualState = await ReadCurrentStateDisplayAsync(formFrame, tableName);
+            }
+
             if (!string.Equals(actualState?.Trim(), expectedState.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException(
@@ -2470,6 +2498,22 @@ public sealed class ServiceNowTicketUpdater
 
         var errorBanner = formFrame.Locator(ServiceNowLocators.FormErrorBannerSelector);
 
+        // ฝัง Marker ลงใน window ของฟอร์มปัจจุบัน เพื่อแยกแยะการ Reload เอกสารจริงหลัง Submit
+        // ออกจาก Same-Document Navigation (เช่น history.replaceState / hash change บน Next Experience)
+        var submitMarker = Guid.NewGuid().ToString("N");
+        var markerStamped = false;
+        try
+        {
+            await formFrame.Locator("body").EvaluateAsync(
+                @"(bodyEl, marker) => { bodyEl.ownerDocument.defaultView.__pwSubmitMarker = marker; }",
+                submitMarker);
+            markerStamped = true;
+        }
+        catch
+        {
+            // หากไม่สามารถฝัง Marker ได้ ให้ใช้พฤติกรรมรอ FrameNavigated ตามปกติ
+        }
+
         var gsftFrame = page.Frames.FirstOrDefault(f =>
             string.Equals(f.Name, "gsft_main", StringComparison.OrdinalIgnoreCase));
         var frameNavigatedTcs = new TaskCompletionSource<IFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2517,32 +2561,96 @@ public sealed class ServiceNowTicketUpdater
                 static t => _ = t.Exception,
                 TaskContinuationOptions.OnlyOnFaulted);
 
-            var completedTask = await Task
-                .WhenAny(frameNavigatedTcs.Task, errorBannerVisibleTask)
-                .WaitAsync(TimeSpan.FromMilliseconds(_settings.ActionTimeoutMs));
+            var deadline = DateTime.UtcNow.AddMilliseconds(_settings.ActionTimeoutMs);
 
-            if (completedTask == errorBannerVisibleTask && errorBannerVisibleTask.IsCompletedSuccessfully)
+            while (true)
             {
-                var clientError = await TryReadErrorBannerTextAsync(formFrame);
-                throw new InvalidOperationException(
-                    $"ไม่สามารถบันทึกเคส {ticketNumber} ได้เนื่องจากพบ Error: {clientError}");
-            }
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException(
+                        $"หมดเวลารอผลการบันทึกหลังกดปุ่ม '{buttonLabel}' สำหรับเคส {ticketNumber}");
+                }
 
-            var navigatedFrame = await frameNavigatedTcs.Task;
-            await navigatedFrame.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new FrameWaitForLoadStateOptions
-            {
-                Timeout = _settings.ActionTimeoutMs
-            });
-            await navigatedFrame.WaitForLoadStateAsync(LoadState.Load, new FrameWaitForLoadStateOptions
-            {
-                Timeout = _settings.ActionTimeoutMs
-            });
+                var completedTask = await Task
+                    .WhenAny(frameNavigatedTcs.Task, errorBannerVisibleTask)
+                    .WaitAsync(remaining);
 
-            if (await errorBanner.First.IsVisibleAsync())
-            {
-                var serverError = await TryReadErrorBannerTextAsync(formFrame);
-                throw new InvalidOperationException(
-                    $"การบันทึกเคส {ticketNumber} ถูกปฏิเสธจากฝั่งเซิร์ฟเวอร์: {serverError}");
+                if (completedTask == errorBannerVisibleTask && errorBannerVisibleTask.IsCompletedSuccessfully)
+                {
+                    var clientError = await TryReadErrorBannerTextAsync(formFrame);
+                    throw new InvalidOperationException(
+                        $"ไม่สามารถบันทึกเคส {ticketNumber} ได้เนื่องจากพบ Error: {clientError}");
+                }
+
+                var navigatedFrame = await frameNavigatedTcs.Task;
+                await navigatedFrame.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new FrameWaitForLoadStateOptions
+                {
+                    Timeout = _settings.ActionTimeoutMs
+                });
+                await navigatedFrame.WaitForLoadStateAsync(LoadState.Load, new FrameWaitForLoadStateOptions
+                {
+                    Timeout = _settings.ActionTimeoutMs
+                });
+
+                // ตรวจสอบว่าเป็นการ Reload เอกสารใหม่จริงหรือไม่ (ถ้า Marker เดิมยังอยู่แสดงว่าเป็น Same-Document Navigation)
+                var isStaleSameDocument = false;
+                if (markerStamped)
+                {
+                    try
+                    {
+                        var currentMarker = await navigatedFrame.EvaluateAsync<string?>(
+                            "() => window.__pwSubmitMarker || null");
+                        isStaleSameDocument = string.Equals(currentMarker, submitMarker, StringComparison.Ordinal);
+                    }
+                    catch
+                    {
+                        // Execution context ถูกทำลายระหว่างกำลัง Reload จริง -> ถือว่ากำลังเปลี่ยนเอกสารแล้ว
+                        isStaleSameDocument = false;
+                    }
+                }
+
+                if (isStaleSameDocument)
+                {
+                    // รีเซ็ต TCS เพื่อรอการ Reload จริงจาก Server POST ต่อ
+                    frameNavigatedTcs = new TaskCompletionSource<IFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                    // ป้องกัน Race Condition หากเอกสารจริง Reload เสร็จในจังหวะก่อนรีเซ็ต TCS
+                    var stillStale = false;
+                    try
+                    {
+                        var markerAfterReset = await navigatedFrame.EvaluateAsync<string?>(
+                            "() => window.__pwSubmitMarker || null");
+                        stillStale = string.Equals(markerAfterReset, submitMarker, StringComparison.Ordinal);
+                    }
+                    catch
+                    {
+                        stillStale = false;
+                    }
+
+                    if (stillStale)
+                    {
+                        continue;
+                    }
+
+                    await navigatedFrame.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new FrameWaitForLoadStateOptions
+                    {
+                        Timeout = _settings.ActionTimeoutMs
+                    });
+                    await navigatedFrame.WaitForLoadStateAsync(LoadState.Load, new FrameWaitForLoadStateOptions
+                    {
+                        Timeout = _settings.ActionTimeoutMs
+                    });
+                }
+
+                if (await errorBanner.First.IsVisibleAsync())
+                {
+                    var serverError = await TryReadErrorBannerTextAsync(formFrame);
+                    throw new InvalidOperationException(
+                        $"การบันทึกเคส {ticketNumber} ถูกปฏิเสธจากฝั่งเซิร์ฟเวอร์: {serverError}");
+                }
+
+                break;
             }
         }
         finally
