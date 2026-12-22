@@ -79,6 +79,11 @@ public sealed class AppSettings
     public string DefaultInputFile { get; set; } = "./tickets.json";
 
     /// <summary>
+    /// ให้ Cursor CLI ช่วยคิดและเพิ่ม Work notes ลงใน Task อัตโนมัติทุกการดำเนินการ (Job 1, Job 2, Job 3 และ File Mode) เมื่อไม่ได้ระบุ WorkNotes เอง
+    /// </summary>
+    public bool AutoGenerateWorkNotesWithCursor { get; set; } = true;
+
+    /// <summary>
     /// วันหยุดพิเศษเพิ่มเติมของไทยหรือบริษัท (รูปแบบ "yyyy-MM-dd" เช่น "2026-12-30") นอกเหนือจากวันหยุดนักขัตฤกษ์ไทยในระบบ
     /// </summary>
     public List<string> AdditionalThaiHolidays { get; set; } = [];

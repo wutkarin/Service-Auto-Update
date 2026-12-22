@@ -12,6 +12,7 @@ public sealed class TicketUpdateItem
     public DateTime? TargetDueDateTime { get; init; }
     public int? ExtendDueDateByDays { get; init; }
     public string? WorkNotes { get; init; }
+    public string? ShortDescription { get; init; }
 
     /// <summary>
     /// เปิดโหมดอ่านคำสั่ง [Resolved] / [Cancel] จากฟิลด์ close_notes เพื่อกดปุ่มปิดหรือยกเลิกเคสอัตโนมัติ
@@ -59,6 +60,7 @@ public sealed class TicketUpdateResult
     public string? AppliedAction { get; init; }
     public string? PreviousDueDate { get; init; }
     public string? DueDate { get; init; }
+    public string? WorkNotesAdded { get; init; }
     public bool IsSuccess { get; init; }
     public bool IsSkipped { get; init; }
     public string? ErrorMessage { get; init; }

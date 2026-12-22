@@ -17,6 +17,7 @@ public sealed class ServiceNowTicketUpdater
 {
     private readonly AppSettings _settings;
     private readonly ServiceNowAuthService _authService;
+    private readonly CursorEmailDrafterService? _cursorDrafter;
 
     private sealed record DateFieldInspection(
         bool IsVisible,
@@ -54,10 +55,14 @@ public sealed class ServiceNowTicketUpdater
         string? ButtonId,
         List<string> VisibleButtons);
 
-    public ServiceNowTicketUpdater(AppSettings settings, ServiceNowAuthService authService)
+    public ServiceNowTicketUpdater(
+        AppSettings settings,
+        ServiceNowAuthService authService,
+        CursorEmailDrafterService? cursorDrafter = null)
     {
         _settings = settings;
         _authService = authService;
+        _cursorDrafter = cursorDrafter;
     }
 
     /// <summary>
@@ -328,13 +333,34 @@ public sealed class ServiceNowTicketUpdater
                 }
             }
 
-            // 3) กรอก Work notes (ถ้ามี)
+            // 3) กรอก Work notes (ใช้ข้อความที่กำหนดเอง หรือให้ Cursor CLI ช่วยคิดอัตโนมัติ)
+            string? resolvedNotes = null;
             if (!string.IsNullOrWhiteSpace(item.WorkNotes))
             {
-                var resolvedNotes = item.WorkNotes
+                resolvedNotes = item.WorkNotes
                     .Replace("{OldDueDate}", previousDateValue ?? "-", StringComparison.OrdinalIgnoreCase)
                     .Replace("{NewDueDate}", appliedDateValue ?? "-", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (_settings.AutoGenerateWorkNotesWithCursor && _cursorDrafter is not null)
+            {
+                resolvedNotes = await _cursorDrafter.DraftWorkNotesAsync(new WorkNotesDraftRequest
+                {
+                    TicketNumber = ticketNumber,
+                    TableName = tableName,
+                    JobName = item.JobName,
+                    ShortDescription = notificationContext?.ShortDescription ?? item.ShortDescription,
+                    Description = notificationContext?.Description,
+                    PreviousState = previousState,
+                    TargetState = item.TargetState,
+                    DateFieldName = dateFieldName,
+                    PreviousDueDate = previousDateValue,
+                    NewDueDate = appliedDateValue,
+                    AppliedAction = submitActionLabel
+                });
+            }
 
+            if (!string.IsNullOrWhiteSpace(resolvedNotes))
+            {
                 await FillWorkNotesAsync(formFrame, tableName, resolvedNotes);
             }
 
@@ -371,6 +397,7 @@ public sealed class ServiceNowTicketUpdater
                 AppliedAction = submitActionLabel,
                 PreviousDueDate = previousDateValue,
                 DueDate = appliedDateValue,
+                WorkNotesAdded = resolvedNotes,
                 NotificationContext = notificationContext,
                 IsSuccess = true
             };
@@ -540,6 +567,30 @@ public sealed class ServiceNowTicketUpdater
                 cleanedCloseNotes);
         }
 
+        // กรอก Work notes สำหรับการปิด/ยกเลิกเคส UAT (ให้ Cursor CLI ช่วยคิดอัตโนมัติ)
+        string? resolvedUatWorkNotes = !string.IsNullOrWhiteSpace(item.WorkNotes) ? item.WorkNotes.Trim() : null;
+        if (string.IsNullOrWhiteSpace(resolvedUatWorkNotes) &&
+            _settings.AutoGenerateWorkNotesWithCursor &&
+            _cursorDrafter is not null)
+        {
+            resolvedUatWorkNotes = await _cursorDrafter.DraftWorkNotesAsync(new WorkNotesDraftRequest
+            {
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                JobName = item.JobName,
+                ShortDescription = item.ShortDescription,
+                PreviousState = previousState,
+                TargetState = isResolve ? "Resolved" : "Cancelled",
+                AppliedAction = actionGoalName,
+                CloseNotes = cleanedCloseNotes
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedUatWorkNotes))
+        {
+            await FillWorkNotesAsync(formFrame, tableName, resolvedUatWorkNotes);
+        }
+
         // ค้นหาปุ่ม UI Action (จับคู่ได้ทั้ง id/action_name เช่น resolved_incident, cancel_incident_task และชื่อบนปุ่ม เช่น Resolve Incident Task, Cancel Task)
         var actionButtonInfo = await ResolveUiActionButtonAsync(formFrame, actionIdentifiers);
         if (!actionButtonInfo.Found || string.IsNullOrWhiteSpace(actionButtonInfo.ButtonSelector))
@@ -580,6 +631,7 @@ public sealed class ServiceNowTicketUpdater
             PreviousState = previousState,
             TargetState = finalState,
             AppliedAction = actionGoalName,
+            WorkNotesAdded = resolvedUatWorkNotes,
             IsSuccess = true
         };
     }

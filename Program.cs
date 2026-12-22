@@ -323,7 +323,11 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
     var page = await browserManager.LaunchAndGetPageAsync(headlessOverride);
     var authService = new ServiceNowAuthService(settings, browserManager);
     var discoveryService = new ServiceNowTicketDiscoveryService(settings, authService);
-    var updater = new ServiceNowTicketUpdater(settings, authService);
+    var sharedCursorDrafter = new CursorEmailDrafterService(
+        settings.AutoStartAssignedTasks.AcknowledgmentEmail,
+        settings.LogDirectory,
+        settings.AdditionalThaiHolidays);
+    var updater = new ServiceNowTicketUpdater(settings, authService, sharedCursorDrafter);
     using LogicAppEmailService? errorEmailService =
         settings.EmailNotification.NotifyAssignedToOnError &&
         !string.IsNullOrWhiteSpace(settings.EmailNotification.LogicAppUrl)
@@ -367,7 +371,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
             var previewFridayStr = ServiceNowDateHelper.FormatForServiceNow(targetFriday, "yyyy-MM-dd HH:mm:ss");
 
             CursorEmailDrafterService? cursorDrafter = ackEmailCfg.Enabled
-                ? new CursorEmailDrafterService(ackEmailCfg, settings.LogDirectory, settings.AdditionalThaiHolidays)
+                ? sharedCursorDrafter
                 : null;
             using LogicAppEmailService? job1EmailService = ackEmailCfg.Enabled
                 ? new LogicAppEmailService(settings.EmailNotification)
@@ -433,6 +437,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                         ExpectedCurrentState = sourceState,
                         TargetState = targetState,
                         TargetDueDateTime = targetFriday,
+                        ShortDescription = discovered.ShortDescription,
                         WorkNotes = string.IsNullOrWhiteSpace(job1Cfg.WorkNotesTemplate)
                             ? null
                             : job1Cfg.WorkNotesTemplate,
@@ -514,6 +519,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                         TicketNumber = discovered.TicketNumber,
                         ExplicitTableName = uatTable,
                         ExpectedCurrentState = uatCfg.UatState,
+                        ShortDescription = discovered.ShortDescription,
                         ProcessCloseNotesDirective = true
                     };
 
@@ -593,6 +599,7 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                             ExplicitTableName = tableName,
                             DateFieldName = dateFieldName,
                             ExtendDueDateByDays = job3Cfg.ExtendByDays,
+                            ShortDescription = discovered.ShortDescription,
                             WorkNotes = string.IsNullOrWhiteSpace(job3Cfg.WorkNotesTemplate)
                                 ? null
                                 : job3Cfg.WorkNotesTemplate

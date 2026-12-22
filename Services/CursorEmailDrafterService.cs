@@ -19,6 +19,22 @@ public sealed class CursorEmailDraftResult
     public string? ErrorMessage { get; init; }
 }
 
+public sealed class WorkNotesDraftRequest
+{
+    public required string TicketNumber { get; init; }
+    public required string TableName { get; init; }
+    public string? JobName { get; init; }
+    public string? ShortDescription { get; init; }
+    public string? Description { get; init; }
+    public string? PreviousState { get; init; }
+    public string? TargetState { get; init; }
+    public string? DateFieldName { get; init; }
+    public string? PreviousDueDate { get; init; }
+    public string? NewDueDate { get; init; }
+    public string? AppliedAction { get; init; }
+    public string? CloseNotes { get; init; }
+}
+
 /// <summary>
 /// บริการเรียก Cursor CLI (`agent`) แบบ Headless เพื่อช่วย Draft Email ภาษาไทยสุภาพเป็นทางการ
 /// สำหรับแจ้ง Raised By / Raised For ใน Job 1 (Assigned -> Work In Progress)
@@ -38,6 +54,12 @@ public sealed class CursorEmailDrafterService
     {
         public string? Subject { get; set; }
         public string? Html { get; set; }
+    }
+
+    private sealed class WorkNotesJsonPayload
+    {
+        public string? Work_Notes { get; set; }
+        public string? WorkNotes { get; set; }
     }
 
     public CursorEmailDrafterService(
@@ -147,6 +169,195 @@ public sealed class CursorEmailDrafterService
             IsSuccess = false,
             ErrorMessage = cliError
         };
+    }
+
+    /// <summary>
+    /// ให้ Cursor CLI ช่วยคิดข้อความ Work notes ภาษาไทยที่กระชับ ชัดเจน เหมาะสำหรับบันทึกลง Task ใน ServiceNow
+    /// </summary>
+    public async Task<string> DraftWorkNotesAsync(
+        WorkNotesDraftRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var prompt = BuildWorkNotesPrompt(request);
+        try
+        {
+            var executablePath = ResolveCursorCliExecutable(_settings.CursorCliPath);
+            Console.WriteLine($"[CURSOR] กำลังให้ Cursor CLI ช่วยคิด Work notes สำหรับเคส {request.TicketNumber}...");
+
+            var (exitCode, stdOut, stdErr) = await RunCursorCliAsync(
+                executablePath,
+                prompt,
+                cancellationToken);
+
+            if (exitCode == 0 && TryExtractWorkNotesText(stdOut, out var noteText) &&
+                !string.IsNullOrWhiteSpace(noteText))
+            {
+                Console.WriteLine($"[CURSOR] สร้าง Work notes สำหรับเคส {request.TicketNumber} สำเร็จ: {Truncate(noteText, 140)}");
+                return noteText.Trim();
+            }
+
+            var detail = !string.IsNullOrWhiteSpace(stdErr)
+                ? stdErr.Trim()
+                : Truncate(stdOut.Trim(), 250);
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[CURSOR] ไม่สามารถสร้าง Work notes จาก Cursor CLI ได้ ({detail}) -> ใช้ข้อความมาตรฐานแทน");
+            Console.ResetColor();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[CURSOR] Cursor CLI ใช้เวลาเกินกำหนดขณะคิด Work notes สำหรับ {request.TicketNumber} -> ใช้ข้อความมาตรฐานแทน");
+            Console.ResetColor();
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[CURSOR] เรียก Cursor CLI เพื่อคิด Work notes ไม่สำเร็จ: {ex.Message} -> ใช้ข้อความมาตรฐานแทน");
+            Console.ResetColor();
+        }
+
+        return BuildFallbackWorkNotes(request);
+    }
+
+    private string BuildWorkNotesPrompt(WorkNotesDraftRequest request)
+    {
+        var isServiceRequest = request.TableName.Equals("sc_task", StringComparison.OrdinalIgnoreCase) ||
+                               request.TableName.Equals("sc_req_item", StringComparison.OrdinalIgnoreCase) ||
+                               request.TableName.Equals("sc_request", StringComparison.OrdinalIgnoreCase);
+        var taskTypeLabel = isServiceRequest
+            ? "Service Request / Catalog Task (งานคำขอที่ลูกค้าส่งมาให้ทาง IT ONE ดำเนินการ ไม่ใช่การแจ้งปัญหา)"
+            : "Incident Task (งานตรวจสอบและแก้ไขปัญหา)";
+
+        var oldDueDate = ResolveBusinessDueDateDisplay(request.PreviousDueDate, "-");
+        var newDueDate = ResolveBusinessDueDateDisplay(request.NewDueDate, "-");
+        var safeShortDesc = string.IsNullOrWhiteSpace(request.ShortDescription) ? "(ไม่ระบุ)" : Truncate(request.ShortDescription.Trim(), 300);
+        var safeDesc = string.IsNullOrWhiteSpace(request.Description) ? "(ไม่มี)" : Truncate(request.Description.Trim(), 1000);
+        var safeCloseNotes = string.IsNullOrWhiteSpace(request.CloseNotes) ? "(ไม่มี)" : Truncate(request.CloseNotes.Trim(), 500);
+
+        return $$"""
+            คุณคือผู้ช่วยเขียน Work notes ภายในระบบ ServiceNow สำหรับทีม IT Support (IT ONE)
+            กรุณาเขียนข้อความ Work notes ภาษาไทยที่สุภาพ กระชับ ชัดเจน และเป็นมืออาชีพ (ความยาว 1-2 ประโยค) เพื่อบันทึกการดำเนินการลงใน Task
+
+            ข้อมูลการดำเนินการ:
+            - ประเภทงาน: {{taskTypeLabel}}
+            - หมายเลข Task: {{request.TicketNumber}}
+            - Job / การดำเนินการ: {{request.JobName ?? "-"}} | Action: {{request.AppliedAction ?? "-"}}
+            - สถานะเดิม -> สถานะใหม่: {{request.PreviousState ?? "-"}} -> {{request.TargetState ?? request.PreviousState ?? "-"}}
+            - กำหนดแล้วเสร็จเดิม -> ใหม่: {{oldDueDate}} -> {{newDueDate}}
+            - หัวข้อ (Short Description): {{safeShortDesc}}
+            - รายละเอียด (Description): {{safeDesc}}
+            - Close Notes (ถ้ามี): {{safeCloseNotes}}
+
+            ข้อกำหนดสำคัญ:
+            1. เป็นข้อความธรรมดา (Plain Text) เท่านั้น ห้ามใช้ HTML, ห้ามใช้ Markdown (** หรือ #), ห้ามใส่หัวข้อหรือคำลงท้ายอีเมล
+            2. หากเป็น Service Request / Catalog Task (sc_task) ห้ามใช้คำว่า "ปัญหา" หรือ "แก้ไขปัญหา" ให้ใช้คำว่า "คำขอ" หรือ "ดำเนินการตามคำขอ" แทน
+            3. หากกล่าวถึงวันที่กำหนดแล้วเสร็จ ให้ระบุเฉพาะวันที่ (yyyy-MM-dd) ไม่ต้องระบุเวลา
+            4. อ้างอิงเฉพาะข้อเท็จจริงจากข้อมูลที่ให้ ห้ามแต่งเติมข้อมูลเพิ่ม
+
+            รูปแบบคำตอบ:
+            ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอื่นหรือ Markdown Code Fence ครอบ:
+            {
+              "work_notes": "ข้อความ Work notes ภาษาไทย 1-2 ประโยค"
+            }
+            """;
+    }
+
+    private string BuildFallbackWorkNotes(WorkNotesDraftRequest request)
+    {
+        var isServiceRequest = request.TableName.Equals("sc_task", StringComparison.OrdinalIgnoreCase) ||
+                               request.TableName.Equals("sc_req_item", StringComparison.OrdinalIgnoreCase) ||
+                               request.TableName.Equals("sc_request", StringComparison.OrdinalIgnoreCase);
+
+        var oldDueDate = ResolveBusinessDueDateDisplay(request.PreviousDueDate, "");
+        var newDueDate = ResolveBusinessDueDateDisplay(request.NewDueDate, "");
+
+        if (string.Equals(request.AppliedAction, "resolved_incident", StringComparison.OrdinalIgnoreCase))
+        {
+            var detail = string.IsNullOrWhiteSpace(request.CloseNotes) ? "" : $": {Truncate(request.CloseNotes.Trim(), 300)}";
+            return $"ดำเนินการปิดเคส (Resolved) เนื่องจากอยู่ในสถานะ UAT เกินกำหนด{detail}";
+        }
+
+        if (string.Equals(request.AppliedAction, "cancel_incident_task", StringComparison.OrdinalIgnoreCase))
+        {
+            var detail = string.IsNullOrWhiteSpace(request.CloseNotes) ? "" : $": {Truncate(request.CloseNotes.Trim(), 300)}";
+            return $"ดำเนินการยกเลิกเคส (Cancel) เนื่องจากอยู่ในสถานะ UAT เกินกำหนด{detail}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.JobName) &&
+            request.JobName.StartsWith("Job3_", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(oldDueDate) && !string.IsNullOrWhiteSpace(newDueDate)
+                ? $"ขยายกำหนดแล้วเสร็จจาก {oldDueDate} เป็น {newDueDate} เนื่องจากอยู่ระหว่างดำเนินการ"
+                : $"อัปเดตขยายกำหนดแล้วเสร็จเป็น {newDueDate} เนื่องจากอยู่ระหว่างดำเนินการ";
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.TargetState) &&
+            request.TargetState.Equals("Work In Progress", StringComparison.OrdinalIgnoreCase))
+        {
+            var dueSuffix = string.IsNullOrWhiteSpace(newDueDate) ? "" : $" กำหนดแล้วเสร็จโดยประมาณ {newDueDate}";
+            return isServiceRequest
+                ? $"รับคำขอและเริ่มดำเนินการตามรายละเอียดคำขอแล้ว{dueSuffix}"
+                : $"รับทราบปัญหาและเริ่มดำเนินการตรวจสอบและแก้ไขแล้ว{dueSuffix}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(newDueDate))
+        {
+            return $"อัปเดตกำหนดแล้วเสร็จของรายการ {request.TicketNumber} เป็น {newDueDate}";
+        }
+
+        return $"อัปเดตข้อมูลรายการ {request.TicketNumber} เรียบร้อยแล้ว";
+    }
+
+    private static bool TryExtractWorkNotesText(string rawOutput, out string workNotes)
+    {
+        workNotes = "";
+        if (string.IsNullOrWhiteSpace(rawOutput))
+        {
+            return false;
+        }
+
+        var trimmed = rawOutput.Trim();
+        var fenceMatch = Regex.Match(trimmed, @"```(?:json)?\s*(\{[\s\S]*?\})\s*```", RegexOptions.IgnoreCase);
+        var jsonCandidate = fenceMatch.Success ? fenceMatch.Groups[1].Value : trimmed;
+
+        if (!jsonCandidate.StartsWith('{'))
+        {
+            var firstBrace = jsonCandidate.IndexOf('{');
+            var lastBrace = jsonCandidate.LastIndexOf('}');
+            if (firstBrace >= 0 && lastBrace > firstBrace)
+            {
+                jsonCandidate = jsonCandidate[firstBrace..(lastBrace + 1)];
+            }
+        }
+
+        if (jsonCandidate.StartsWith('{'))
+        {
+            try
+            {
+                var payload = JsonSerializer.Deserialize<WorkNotesJsonPayload>(jsonCandidate, CaseInsensitiveJsonOptions);
+                var extracted = payload?.Work_Notes ?? payload?.WorkNotes;
+                if (!string.IsNullOrWhiteSpace(extracted))
+                {
+                    workNotes = extracted.Trim();
+                    return true;
+                }
+            }
+            catch
+            {
+                // fallback ด้านล่าง
+            }
+        }
+
+        // กรณีโมเดลตอบกลับมาเป็น plain text ตรงๆ โดยไม่ห่อ JSON
+        if (!trimmed.StartsWith('{') && !trimmed.Contains("```", StringComparison.Ordinal) && trimmed.Length <= 1000)
+        {
+            workNotes = trimmed;
+            return true;
+        }
+
+        return false;
     }
 
     private static bool IsServiceRequestTask(TicketUpdateResult result) =>
