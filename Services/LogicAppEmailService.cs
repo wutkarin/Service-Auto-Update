@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -41,7 +42,8 @@ public sealed class LogicAppEmailService : IDisposable
                 {
                     EnabledSslProtocols = SslProtocols.Tls12
                 },
-                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
             };
             _httpClient = new HttpClient(handler)
             {
@@ -106,47 +108,96 @@ public sealed class LogicAppEmailService : IDisposable
             };
         }
 
-        try
-        {
-            var jsonPayload = JsonSerializer.Serialize(normalizedPayload, PayloadJsonOptions);
-            using var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
-            using var response = await _httpClient.PostAsync(endpointUri, content, cancellationToken);
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+        var jsonPayload = JsonSerializer.Serialize(normalizedPayload, PayloadJsonOptions);
+        var maxAttempts = Math.Clamp(_settings.MaxRetries, 1, 10);
+        var baseRetryDelayMs = Math.Clamp(_settings.RetryDelayMs, 200, 60_000);
 
-            if (response.IsSuccessStatusCode)
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            var retryDelayMs = baseRetryDelayMs * attempt;
+
+            try
             {
+                using var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
+                using var response = await _httpClient.PostAsync(endpointUri, content, cancellationToken);
+                var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+
+                if (response.IsSuccessStatusCode)
+                {
+                    return new EmailSendResult
+                    {
+                        IsSuccess = true,
+                        StatusCode = (int)response.StatusCode,
+                        ResponseBody = responseBody
+                    };
+                }
+
+                if (attempt < maxAttempts && IsTransientStatusCode(response.StatusCode))
+                {
+                    LogRetryWarning(
+                        attempt,
+                        maxAttempts,
+                        retryDelayMs,
+                        $"Azure Logic App ตอบกลับสถานะ {(int)response.StatusCode} ({response.ReasonPhrase})");
+                    await Task.Delay(retryDelayMs, cancellationToken);
+                    continue;
+                }
+
                 return new EmailSendResult
                 {
-                    IsSuccess = true,
+                    IsSuccess = false,
                     StatusCode = (int)response.StatusCode,
+                    ErrorMessage = $"Azure Logic App ตอบกลับสถานะ {(int)response.StatusCode} ({response.ReasonPhrase})",
                     ResponseBody = responseBody
                 };
             }
+            catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (attempt < maxAttempts)
+                {
+                    LogRetryWarning(
+                        attempt,
+                        maxAttempts,
+                        retryDelayMs,
+                        $"เชื่อมต่อ Azure Logic App หมดเวลา (Timeout {_settings.TimeoutSeconds} วินาที): {ex.Message}");
+                    await Task.Delay(retryDelayMs, cancellationToken);
+                    continue;
+                }
 
-            return new EmailSendResult
+                return new EmailSendResult
+                {
+                    IsSuccess = false,
+                    ErrorMessage = $"เชื่อมต่อ Azure Logic App หมดเวลา (Timeout {_settings.TimeoutSeconds} วินาที หลังลอง {attempt}/{maxAttempts} ครั้ง): {ex.Message}"
+                };
+            }
+            catch (Exception ex) when (attempt < maxAttempts && IsTransientException(ex, cancellationToken))
             {
-                IsSuccess = false,
-                StatusCode = (int)response.StatusCode,
-                ErrorMessage = $"Azure Logic App ตอบกลับสถานะ {(int)response.StatusCode} ({response.ReasonPhrase})",
-                ResponseBody = responseBody
-            };
+                LogRetryWarning(
+                    attempt,
+                    maxAttempts,
+                    retryDelayMs,
+                    FormatExceptionChain(ex));
+                await Task.Delay(retryDelayMs, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                var attemptNote = maxAttempts > 1 && IsTransientException(ex, cancellationToken)
+                    ? $" (หลังลอง {attempt}/{maxAttempts} ครั้ง)"
+                    : "";
+
+                return new EmailSendResult
+                {
+                    IsSuccess = false,
+                    ErrorMessage = $"เกิดข้อผิดพลาดขณะส่งอีเมลผ่าน Azure Logic App{attemptNote}: {FormatExceptionChain(ex)}"
+                };
+            }
         }
-        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+
+        return new EmailSendResult
         {
-            return new EmailSendResult
-            {
-                IsSuccess = false,
-                ErrorMessage = $"เชื่อมต่อ Azure Logic App หมดเวลา (Timeout {_settings.TimeoutSeconds} วินาที): {ex.Message}"
-            };
-        }
-        catch (Exception ex)
-        {
-            return new EmailSendResult
-            {
-                IsSuccess = false,
-                ErrorMessage = $"เกิดข้อผิดพลาดขณะส่งอีเมลผ่าน Azure Logic App: {FormatExceptionChain(ex)}"
-            };
-        }
+            IsSuccess = false,
+            ErrorMessage = $"ส่งอีเมลผ่าน Azure Logic App ไม่สำเร็จหลังลองครบ {maxAttempts} ครั้ง"
+        };
     }
 
     /// <summary>
@@ -250,6 +301,114 @@ public sealed class LogicAppEmailService : IDisposable
             htmlBody: html,
             attachmentFilePaths: attachments,
             cancellationToken: cancellationToken);
+    }
+
+    /// <summary>
+    /// ส่งอีเมลแจ้งเตือนไปยัง Assigned To เมื่อการดำเนินการอัปเดตเคสไม่สำเร็จ พร้อมรายละเอียด Error และแนบ Screenshot (ถ้ามี)
+    /// </summary>
+    public async Task<EmailSendResult> SendTicketErrorNotificationAsync(
+        TicketUpdateResult failedResult,
+        string recipientEmail,
+        string? ticketUrl = null,
+        bool attachScreenshot = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(failedResult);
+
+        var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        var prefix = string.IsNullOrWhiteSpace(_settings.SubjectPrefix)
+            ? "[ServiceNow Auto-Updater]"
+            : _settings.SubjectPrefix.Trim();
+
+        var jobPart = string.IsNullOrWhiteSpace(failedResult.JobName)
+            ? ""
+            : $" ({failedResult.JobName})";
+        var subject = $"{prefix} แจ้งเตือนดำเนินการไม่สำเร็จ: {failedResult.TicketNumber}{jobPart}";
+
+        var attachments = new List<string>();
+        var hasScreenshotAttachment = false;
+        if (attachScreenshot &&
+            !string.IsNullOrWhiteSpace(failedResult.ScreenshotPath) &&
+            File.Exists(failedResult.ScreenshotPath))
+        {
+            attachments.Add(failedResult.ScreenshotPath);
+            hasScreenshotAttachment = true;
+        }
+
+        var html = BuildTicketErrorHtml(failedResult, ticketUrl, now, hasScreenshotAttachment);
+
+        return await SendEmailAsync(
+            subject: subject,
+            htmlBody: html,
+            tos: recipientEmail,
+            attachmentFilePaths: attachments,
+            cancellationToken: cancellationToken);
+    }
+
+    private static string BuildTicketErrorHtml(
+        TicketUpdateResult item,
+        string? ticketUrl,
+        string timestamp,
+        bool hasScreenshotAttachment)
+    {
+        var stateChange = FormatTransition(item.PreviousState, item.TargetState);
+        var dateChange = FormatTransition(item.PreviousDueDate, item.DueDate);
+        var assignedToName = item.NotificationContext?.AssignedToName;
+        var assignedToEmail = item.NotificationContext?.AssignedToEmail;
+        var assignedToDisplay = string.IsNullOrWhiteSpace(assignedToName)
+            ? (assignedToEmail ?? "-")
+            : string.IsNullOrWhiteSpace(assignedToEmail)
+                ? assignedToName
+                : $"{assignedToName} ({assignedToEmail})";
+
+        var ticketLinkHtml = !string.IsNullOrWhiteSpace(ticketUrl)
+            ? $"<a href=\"{WebUtility.HtmlEncode(ticketUrl)}\" style=\"color: #0f6cbd; font-weight: 600;\">{WebUtility.HtmlEncode(item.TicketNumber)}</a>"
+            : $"<strong>{WebUtility.HtmlEncode(item.TicketNumber)}</strong>";
+
+        var errorText = string.IsNullOrWhiteSpace(item.ErrorMessage)
+            ? "ไม่ทราบสาเหตุข้อผิดพลาด"
+            : item.ErrorMessage;
+
+        var screenshotNote = hasScreenshotAttachment
+            ? $"<p style=\"margin: 12px 0 0 0; color: #555;\">แนบภาพหน้าจอขณะเกิดข้อผิดพลาดมาพร้อมอีเมลนี้แล้ว (<code>{WebUtility.HtmlEncode(Path.GetFileName(item.ScreenshotPath))}</code>)</p>"
+            : "";
+
+        return $"""
+            <div style="font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 14px; color: #222; line-height: 1.5;">
+              <h2 style="margin: 0 0 8px 0; color: #a4262c;">แจ้งเตือน: ดำเนินการอัปเดตเคสอัตโนมัติไม่สำเร็จ</h2>
+              <p style="margin: 0 0 12px 0; color: #555;">เวลา: {WebUtility.HtmlEncode(timestamp)} | เครื่อง: {WebUtility.HtmlEncode(Environment.MachineName)}</p>
+              <table style="border-collapse: collapse; width: 100%; max-width: 720px; font-size: 13px; margin-bottom: 14px;">
+                <tbody>
+                  <tr>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px; background: #f3f2f1; width: 160px;"><strong>Ticket</strong></td>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px;">{ticketLinkHtml} (Table: <code>{WebUtility.HtmlEncode(item.TableName)}</code>)</td>
+                  </tr>
+                  <tr>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px; background: #f3f2f1;"><strong>Job</strong></td>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px;">{WebUtility.HtmlEncode(item.JobName ?? "-")}</td>
+                  </tr>
+                  <tr>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px; background: #f3f2f1;"><strong>Assigned To</strong></td>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px;">{WebUtility.HtmlEncode(assignedToDisplay)}</td>
+                  </tr>
+                  <tr>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px; background: #f3f2f1;"><strong>State</strong></td>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px;">{WebUtility.HtmlEncode(stateChange)}</td>
+                  </tr>
+                  <tr>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px; background: #f3f2f1;"><strong>Date ({WebUtility.HtmlEncode(item.DateFieldName ?? "due_date")})</strong></td>
+                    <td style="border: 1px solid #d1d1d1; padding: 6px 10px;">{WebUtility.HtmlEncode(dateChange)}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div style="border-left: 4px solid #a4262c; background: #fdf3f4; padding: 10px 12px; margin: 0 0 12px 0; max-width: 700px;">
+                <strong style="color: #a4262c;">รายละเอียดข้อผิดพลาด:</strong>
+                <pre style="margin: 6px 0 0 0; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; font-size: 12px; color: #333;">{WebUtility.HtmlEncode(errorText)}</pre>
+              </div>
+              <p style="margin: 0; color: #444;">กรุณาตรวจสอบสถานะและฟิลด์วันที่ของเคสนี้บน ServiceNow ด้วยตนเองอีกครั้ง (บางขั้นตอนอาจถูกบันทึกไปแล้วก่อนเกิดข้อผิดพลาด)</p>
+              {screenshotNote}
+            </div>
+            """;
     }
 
     private static string BuildExecutionSummaryHtml(
@@ -357,6 +516,43 @@ public sealed class LogicAppEmailService : IDisposable
         }
 
         return $"{before.Trim()} -> {after.Trim()}";
+    }
+
+    private static bool IsTransientStatusCode(HttpStatusCode statusCode)
+    {
+        var code = (int)statusCode;
+        return statusCode == HttpStatusCode.RequestTimeout ||
+               statusCode == HttpStatusCode.TooManyRequests ||
+               (code >= 500 && code < 600);
+    }
+
+    private static bool IsTransientException(Exception ex, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        Exception? current = ex;
+        while (current is not null)
+        {
+            if (current is HttpRequestException or IOException or SocketException or AuthenticationException)
+            {
+                return true;
+            }
+
+            current = current.InnerException;
+        }
+
+        return false;
+    }
+
+    private static void LogRetryWarning(int attempt, int maxAttempts, int retryDelayMs, string reason)
+    {
+        Console.ForegroundColor = ConsoleColor.DarkYellow;
+        Console.WriteLine(
+            $"[EMAIL][WARN] ส่งอีเมลผ่าน Azure Logic App ไม่สำเร็จ (ครั้งที่ {attempt}/{maxAttempts}): {reason} -> ลองใหม่ใน {retryDelayMs / 1000.0:0.#} วินาที...");
+        Console.ResetColor();
     }
 
     private static string FormatExceptionChain(Exception ex)

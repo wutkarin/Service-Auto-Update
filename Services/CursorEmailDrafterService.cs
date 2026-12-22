@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using ServiceNowAutoUpdater.Helpers;
 using ServiceNowAutoUpdater.Models;
 
 namespace ServiceNowAutoUpdater.Services;
@@ -31,6 +32,7 @@ public sealed class CursorEmailDrafterService
 
     private readonly Job1AcknowledgmentEmailSettings _settings;
     private readonly string _logDirectory;
+    private readonly IReadOnlyList<string> _additionalThaiHolidays;
 
     private sealed class DraftJsonPayload
     {
@@ -38,10 +40,14 @@ public sealed class CursorEmailDrafterService
         public string? Html { get; set; }
     }
 
-    public CursorEmailDrafterService(Job1AcknowledgmentEmailSettings settings, string logDirectory)
+    public CursorEmailDrafterService(
+        Job1AcknowledgmentEmailSettings settings,
+        string logDirectory,
+        IReadOnlyList<string>? additionalThaiHolidays = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _logDirectory = string.IsNullOrWhiteSpace(logDirectory) ? "./logs" : logDirectory;
+        _additionalThaiHolidays = additionalThaiHolidays ?? [];
     }
 
     public async Task<CursorEmailDraftResult> DraftAcknowledgmentEmailAsync(
@@ -143,18 +149,49 @@ public sealed class CursorEmailDrafterService
         };
     }
 
+    private static bool IsServiceRequestTask(TicketUpdateResult result) =>
+        result.TableName.Equals("sc_task", StringComparison.OrdinalIgnoreCase) ||
+        result.TableName.Equals("sc_req_item", StringComparison.OrdinalIgnoreCase) ||
+        result.TableName.Equals("sc_request", StringComparison.OrdinalIgnoreCase);
+
     private static string ResolveDisplayCaseNumber(TicketUpdateResult result) =>
         !string.IsNullOrWhiteSpace(result.NotificationContext?.IncidentNumber)
             ? result.NotificationContext.IncidentNumber.Trim()
             : result.TicketNumber.Trim();
 
+    private string ResolveBusinessDueDateDisplay(string? rawDueDate, string fallbackText)
+    {
+        if (string.IsNullOrWhiteSpace(rawDueDate))
+        {
+            return fallbackText;
+        }
+
+        var trimmed = rawDueDate.Trim();
+        if (!ServiceNowDateHelper.TryParseServiceNowDateTime(trimmed, null, out var parsed, out var matchedFormat))
+        {
+            return trimmed;
+        }
+
+        var adjusted = ThaiHolidayCalendar.AdjustToNextBusinessDay(parsed, out var skippedReasons, _additionalThaiHolidays);
+        var dateOnlyStr = adjusted.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (adjusted != parsed)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine(
+                $"[DATE]   กำหนดแล้วเสร็จเดิม '{trimmed}' ตรงกับวันหยุด ({string.Join(", ", skippedReasons)}) -> ปรับเป็นวันทำการถัดไป: '{dateOnlyStr}'");
+            Console.ResetColor();
+        }
+
+        return dateOnlyStr;
+    }
+
     private string BuildPrompt(TicketUpdateResult result, string displayCaseNumber, string? shortDescription, string? description)
     {
+        var isServiceRequest = IsServiceRequestTask(result);
         var ctx = result.NotificationContext;
         var raisedBy = FormatPersonForPrompt(ctx?.RaisedByName, ctx?.RaisedByEmail);
         var raisedFor = FormatPersonForPrompt(ctx?.RaisedForName, ctx?.RaisedForEmail);
-        var dueDate = string.IsNullOrWhiteSpace(result.DueDate) ? "(ตามกำหนดการของทีม)" : result.DueDate.Trim();
-        var targetState = string.IsNullOrWhiteSpace(result.TargetState) ? "Work In Progress" : result.TargetState.Trim();
+        var dueDate = ResolveBusinessDueDateDisplay(result.DueDate, "(ตามกำหนดการของทีม)");
         var safeDesc = string.IsNullOrWhiteSpace(description)
             ? "(ไม่มีรายละเอียดเพิ่มเติม)"
             : Truncate(description, 2500);
@@ -163,14 +200,61 @@ public sealed class CursorEmailDrafterService
             : shortDescription;
         var signatureName = ResolveSignatureName(ctx);
 
+        if (isServiceRequest)
+        {
+            return $$"""
+                คุณคือผู้ช่วยเขียนอีเมลภาษาไทยระดับมืออาชีพสำหรับทีม IT Support (IT ONE)
+                กรุณา Draft อีเมลแจ้งรับคำขอ (Service Request Acknowledgment Email) ถึงผู้ขอรับบริการ (Requested For) และผู้เปิดคำขอ (Opened By) ด้วยภาษาไทยที่สุภาพ เป็นทางการ กระชับ และชัดเจน
+
+                ข้อควรระวังสำคัญ:
+                - รายการนี้เป็น Service Request / Catalog Task (งานคำขอที่ลูกค้าส่งมาให้ทาง IT ONE ดำเนินการ ไม่ใช่การแจ้งปัญหาหรือ Incident)
+                - ห้ามใช้คำว่า "ปัญหา", "ประเด็นปัญหา", "แก้ไขปัญหา" หรือ "ตรวจสอบและแก้ไข" ให้ใช้คำว่า "คำขอ", "รายละเอียดคำขอ" และ "ดำเนินการตามคำขอ" แทน
+                - ห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress" หรือกล่าวถึงการเปลี่ยนสถานะเคส
+
+                ข้อมูลคำขอจาก ServiceNow:
+                - ประเภทงาน: Service Request / Catalog Task (งานคำขอให้ดำเนินการ)
+                - หมายเลขคำขอ: {{displayCaseNumber}}
+                - กำหนดแล้วเสร็จโดยประมาณ: {{dueDate}}
+                - Opened By (ผู้เปิดคำขอ): {{raisedBy}}
+                - Requested For (ผู้ขอรับบริการ): {{raisedFor}}
+                - Assigned To (ผู้รับผิดชอบดำเนินการ): {{signatureName}}
+                - หัวข้อคำขอ (Short Description): {{safeShortDesc}}
+                - รายละเอียดคำขอ (Description):
+                {{safeDesc}}
+
+                ข้อกำหนดของอีเมล:
+                1. ขึ้นต้นคำทักทายอย่างสุภาพโดยอ้างอิงชื่อ Requested For / Opened By (หากมีชื่อ) เช่น "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "เรียน ท่านผู้ขอรับบริการและผู้เกี่ยวข้อง")
+                2. แจ้งให้ทราบว่าทางทีมได้รับคำขอและรายละเอียดของรายการหมายเลข {{displayCaseNumber}} เรียบร้อยแล้ว และอยู่ระหว่างดำเนินการให้ตามคำขอโดยเร็วที่สุด (ให้ใช้หมายเลข {{displayCaseNumber}} เสมอ และห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress")
+                3. สรุปรายละเอียดคำขอจาก Short Description และ Description อย่างกระชับ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
+                4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) โดยแสดงเฉพาะวันที่ไม่ต้องระบุเวลา พร้อมแจ้งว่าจะอัปเดตความคืบหน้าหรือแจ้งให้ทราบอีกครั้งเมื่อดำเนินการเรียบร้อยแล้ว (ไม่ต้องเขียนวันที่ซ้ำซ้อนหลายย่อหน้าหากแสดงไว้ในกล่องสรุปแล้ว)
+                5. ลงท้ายอีเมลทุกครั้งด้วยรูปแบบนี้เท่านั้น (ขึ้นบรรทัดใหม่ระหว่างคำลงท้ายและชื่อ):
+                   ขอแสดงความนับถือ
+                   {{signatureName}}
+                6. การจัดรูปแบบ HTML (สำคัญมาก — ต้องสวยงาม อ่านง่าย และใช้ใน Outlook ได้ดี):
+                   - บังคับฟอนต์ทุกส่วนเป็น font-family: Tahoma, sans-serif; และขนาด font-size: 10pt; เท่านั้น (ห้ามใช้ฟอนต์อื่นหรือขนาดอื่น และไม่ต้องมี <html> หรือ <body> tag)
+                   - ต้องใช้ตัวหนา (<strong>) และสีเน้นแบบสุภาพ (เช่น #0f6cbd) เพื่อเน้นข้อมูลสำคัญให้ชัดเจน ได้แก่ หมายเลขคำขอ ({{displayCaseNumber}}), หัวข้อรายการต่างๆ และกำหนดแล้วเสร็จโดยประมาณ
+                   - จัดส่วนสรุปรายละเอียดคำขอให้อยู่ในกล่องเน้นข้อความ (เช่น <div style="background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;">) แสดง หมายเลขคำขอ, รายละเอียดคำขอ และกำหนดแล้วเสร็จโดยประมาณ อย่างเป็นระเบียบ (ไม่ต้องแสดงลิงก์เคสหรือ URL ใดๆ ในอีเมล)
+                   - ใช้แท็ก <p> แบ่งย่อหน้าให้ชัดเจน ไม่เขียนติดกันเป็นข้อความธรรมดาด้วย <br> อย่างเดียว
+
+                รูปแบบคำตอบ (สำคัญมาก):
+                ให้ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอธิบายอื่นหรือ Markdown Code Fence ครอบ:
+                {
+                  "subject": "หัวข้ออีเมลภาษาไทยที่สุภาพเกี่ยวกับการรับคำขอดำเนินการและมีหมายเลข {{displayCaseNumber}}",
+                  "html": "<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\"><p>...</p><div style=\"background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;\">...</div><p>ขอแสดงความนับถือ<br/>{{signatureName}}</p></div>"
+                }
+                """;
+        }
+
         return $$"""
             คุณคือผู้ช่วยเขียนอีเมลภาษาไทยระดับมืออาชีพสำหรับทีม IT Support
             กรุณา Draft อีเมลแจ้งรับทราบปัญหา (Acknowledgment Email) ถึงผู้แจ้ง (Raised By) และผู้ใช้งาน/ผู้ได้รับผลกระทบ (Raised For) ด้วยภาษาไทยที่สุภาพ เป็นทางการ กระชับ และชัดเจน
 
+            ข้อควรระวังสำคัญ:
+            - ห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress" หรือกล่าวถึงการเปลี่ยนสถานะเคส
+
             ข้อมูลเคสจาก ServiceNow:
             - หมายเลขเคส (Incident): {{displayCaseNumber}}
-            - สถานะปัจจุบัน: {{targetState}}
-            - กำหนดแล้วเสร็จโดยประมาณ (วันศุกร์ที่ 2 ที่จะถึง): {{dueDate}}
+            - กำหนดแล้วเสร็จโดยประมาณ: {{dueDate}}
             - Raised By (ผู้แจ้ง): {{raisedBy}}
             - Raised For (ผู้ใช้งาน/ผู้เกี่ยวข้อง): {{raisedFor}}
             - Assigned To (ผู้รับผิดชอบเคส): {{signatureName}}
@@ -180,15 +264,15 @@ public sealed class CursorEmailDrafterService
 
             ข้อกำหนดของอีเมล:
             1. ขึ้นต้นคำทักทายอย่างสุภาพโดยอ้างอิงชื่อ Raised For / Raised By (หากมีชื่อ) เช่น "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง")
-            2. แจ้งให้ทราบว่าทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข {{displayCaseNumber}} เรียบร้อยแล้ว ขณะนี้ปรับสถานะเป็น "{{targetState}}" และจะรีบดำเนินการตรวจสอบและแก้ไขโดยเร็วที่สุด (ให้ใช้หมายเลข {{displayCaseNumber}} เสมอ)
+            2. แจ้งให้ทราบว่าทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข {{displayCaseNumber}} เรียบร้อยแล้ว และจะรีบดำเนินการตรวจสอบและแก้ไขโดยเร็วที่สุด (ให้ใช้หมายเลข {{displayCaseNumber}} เสมอ และห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress")
             3. สรุปประเด็นปัญหาจาก Short Description และ Description อย่างกระชับ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
-            4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) พร้อมแจ้งว่าจะอัปเดตความคืบหน้าให้ทราบเพิ่มเติมหากมีข้อมูลหรือดำเนินการเรียบร้อยแล้ว
+            4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) โดยแสดงเฉพาะวันที่ไม่ต้องระบุเวลา พร้อมแจ้งว่าจะอัปเดตความคืบหน้าให้ทราบเพิ่มเติมหากมีข้อมูลหรือดำเนินการเรียบร้อยแล้ว (ไม่ต้องเขียนวันที่ซ้ำซ้อนหลายย่อหน้าหากแสดงไว้ในกล่องสรุปแล้ว)
             5. ลงท้ายอีเมลทุกครั้งด้วยรูปแบบนี้เท่านั้น (ขึ้นบรรทัดใหม่ระหว่างคำลงท้ายและชื่อ):
                ขอแสดงความนับถือ
                {{signatureName}}
             6. การจัดรูปแบบ HTML (สำคัญมาก — ต้องสวยงาม อ่านง่าย และใช้ใน Outlook ได้ดี):
                - บังคับฟอนต์ทุกส่วนเป็น font-family: Tahoma, sans-serif; และขนาด font-size: 10pt; เท่านั้น (ห้ามใช้ฟอนต์อื่นหรือขนาดอื่น และไม่ต้องมี <html> หรือ <body> tag)
-               - ต้องใช้ตัวหนา (<strong>) และสีเน้นแบบสุภาพ (เช่น #0f6cbd) เพื่อเน้นข้อมูลสำคัญให้ชัดเจน ได้แก่ หมายเลขเคส ({{displayCaseNumber}}), สถานะ ("{{targetState}}"), หัวข้อรายการต่างๆ และกำหนดแล้วเสร็จโดยประมาณ
+               - ต้องใช้ตัวหนา (<strong>) และสีเน้นแบบสุภาพ (เช่น #0f6cbd) เพื่อเน้นข้อมูลสำคัญให้ชัดเจน ได้แก่ หมายเลขเคส ({{displayCaseNumber}}), หัวข้อรายการต่างๆ และกำหนดแล้วเสร็จโดยประมาณ
                - จัดส่วนสรุปรายละเอียดเคสให้อยู่ในกล่องเน้นข้อความ (เช่น <div style="background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;">) แสดง หมายเลขเคส, สรุปประเด็นปัญหา และกำหนดแล้วเสร็จโดยประมาณ อย่างเป็นระเบียบ (ไม่ต้องแสดงลิงก์เคสหรือ URL ใดๆ ในอีเมล)
                - ใช้แท็ก <p> แบ่งย่อหน้าให้ชัดเจน ไม่เขียนติดกันเป็นข้อความธรรมดาด้วย <br> อย่างเดียว
 
@@ -467,6 +551,7 @@ public sealed class CursorEmailDrafterService
         string? shortDescription,
         string? description)
     {
+        var isServiceRequest = IsServiceRequestTask(result);
         var ctx = result.NotificationContext;
         var greetingNames = new[] { ctx?.RaisedForName, ctx?.RaisedByName }
             .Where(n => !string.IsNullOrWhiteSpace(n))
@@ -476,32 +561,45 @@ public sealed class CursorEmailDrafterService
 
         var greeting = greetingNames.Count > 0
             ? $"เรียน คุณ{string.Join(" และ คุณ", greetingNames)}"
-            : "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง";
+            : isServiceRequest
+                ? "เรียน ท่านผู้ขอรับบริการและผู้เกี่ยวข้อง"
+                : "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง";
 
         var subjectTitle = string.IsNullOrWhiteSpace(shortDescription)
-            ? "แจ้งรับทราบและอยู่ระหว่างดำเนินการตรวจสอบ"
+            ? (isServiceRequest ? "แจ้งรับคำขอและอยู่ระหว่างดำเนินการ" : "แจ้งรับทราบและอยู่ระหว่างดำเนินการตรวจสอบ")
             : Truncate(shortDescription, 120);
 
-        var subject = $"[{displayCaseNumber}] แจ้งรับทราบปัญหาและดำเนินการตรวจสอบ - {subjectTitle}";
-        var targetState = string.IsNullOrWhiteSpace(result.TargetState) ? "Work In Progress" : result.TargetState.Trim();
-        var dueDate = string.IsNullOrWhiteSpace(result.DueDate) ? "-" : result.DueDate.Trim();
+        var subject = isServiceRequest
+            ? $"[{displayCaseNumber}] แจ้งรับคำขอและอยู่ระหว่างดำเนินการ - {subjectTitle}"
+            : $"[{displayCaseNumber}] แจ้งรับทราบปัญหาและดำเนินการตรวจสอบ - {subjectTitle}";
+        var dueDate = ResolveBusinessDueDateDisplay(result.DueDate, "-");
         var signatureName = ResolveSignatureName(ctx);
 
         var detailHtml = string.IsNullOrWhiteSpace(description)
             ? ""
             : $"<p style=\"margin: 8px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;\"><strong>รายละเอียดเพิ่มเติม:</strong><br/>{WebUtility.HtmlEncode(Truncate(description, 1500)).Replace("\n", "<br/>")}</p>";
 
+        var openingText = isServiceRequest
+            ? $"ทางทีมได้รับคำขอและรายละเอียดของรายการหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> เรียบร้อยแล้ว และอยู่ระหว่างดำเนินการตามคำขอให้โดยเร็วที่สุด"
+            : $"ทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> เรียบร้อยแล้ว และจะรีบดำเนินการตรวจสอบและแก้ไขให้โดยเร็วที่สุด";
+
+        var caseNumberLabel = isServiceRequest ? "หมายเลขคำขอ" : "หมายเลขเคส";
+        var titleLabel = isServiceRequest ? "หัวข้อคำขอ" : "หัวข้อปัญหา";
+        var closingText = isServiceRequest
+            ? "หากมีความคืบหน้าหรือดำเนินการเรียบร้อยแล้ว ทางทีมจะรีบแจ้งให้ทราบเพิ่มเติมครับ"
+            : "หากมีความคืบหน้าหรือดำเนินการตรวจสอบเรียบร้อยแล้ว ทางทีมจะรีบแจ้งให้ทราบเพิ่มเติมครับ";
+
         var html = $"""
             <div style="font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;">
               <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">{WebUtility.HtmlEncode(greeting)}</p>
-              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">ทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> เรียบร้อยแล้ว ขณะนี้ได้ปรับสถานะเป็น <strong>{WebUtility.HtmlEncode(targetState)}</strong> และจะรีบดำเนินการตรวจสอบและแก้ไขให้โดยเร็วที่สุด</p>
+              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">{openingText}</p>
               <div style="background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 12px 16px; margin: 14px 0; font-family: Tahoma, sans-serif; font-size: 10pt;">
-                <p style="margin: 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>หมายเลขเคส:</strong> {WebUtility.HtmlEncode(displayCaseNumber)}</p>
-                <p style="margin: 6px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>หัวข้อปัญหา:</strong> {WebUtility.HtmlEncode(shortDescription ?? "-")}</p>
+                <p style="margin: 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>{caseNumberLabel}:</strong> {WebUtility.HtmlEncode(displayCaseNumber)}</p>
+                <p style="margin: 6px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>{titleLabel}:</strong> {WebUtility.HtmlEncode(shortDescription ?? "-")}</p>
                 <p style="margin: 6px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;"><strong>กำหนดแล้วเสร็จโดยประมาณ:</strong> {WebUtility.HtmlEncode(dueDate)}</p>
                 {detailHtml}
               </div>
-              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">หากมีความคืบหน้าหรือดำเนินการตรวจสอบเรียบร้อยแล้ว ทางทีมจะรีบแจ้งให้ทราบเพิ่มเติมครับ</p>
+              <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">{closingText}</p>
               <p style="margin-top: 16px; font-family: Tahoma, sans-serif; font-size: 10pt;">ขอแสดงความนับถือ<br/>{WebUtility.HtmlEncode(signatureName)}</p>
             </div>
             """;

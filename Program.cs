@@ -33,15 +33,21 @@ if (settings.ServiceNowBaseUrl.Contains("YOUR_INSTANCE", StringComparison.Ordina
 // - `dotnet run -- --job3` หรือ `--extend` -> รันเฉพาะ Job 3 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
 // - `dotnet run -- --table sc_task`       -> กรองเฉพาะตารางที่ระบุ
 // - `dotnet run -- --test-email`          -> ทดสอบส่งอีเมลผ่าน Azure Logic App (ไม่เปิด Chrome)
+// - `dotnet run -- --retry-email TASK...` -> ส่งอีเมลซ้ำแบบ Manual จากผลลัพธ์ล่าสุดใน logs/summary_*.json (ไม่เปิด Chrome)
+// - `dotnet run -- --send-ack TASK...`    -> ดึงข้อมูลจริงจาก ServiceNow (sc_task / incident_task) แล้ว Draft & ส่ง Acknowledgment Email แบบ Manual (ไม่แก้ข้อมูลบนฟอร์ม)
 // - `dotnet run -- --test-cursor-draft`   -> ทดสอบให้ Cursor CLI ช่วย Draft Email แจ้งรับทราบเคส (ไม่เปิด Chrome และไม่ส่งอีเมลจริง)
 // - `dotnet run -- .\tickets.json`        -> รันโหมดอ่านเคสจากไฟล์ JSON/CSV
 if (args.Any(a => a.Equals("--test-cursor-draft", StringComparison.OrdinalIgnoreCase)))
 {
-    var drafter = new CursorEmailDrafterService(settings.AutoStartAssignedTasks.AcknowledgmentEmail, settings.LogDirectory);
+    var drafter = new CursorEmailDrafterService(
+        settings.AutoStartAssignedTasks.AcknowledgmentEmail,
+        settings.LogDirectory,
+        settings.AdditionalThaiHolidays);
     var sampleFriday = ServiceNowDateHelper.CalculateNthUpcomingFriday(
         DateTime.Now,
         settings.AutoStartAssignedTasks.UpcomingFridayOccurrence,
-        settings.AutoStartAssignedTasks.DefaultDueTime);
+        settings.AutoStartAssignedTasks.DefaultDueTime,
+        settings.AdditionalThaiHolidays);
 
     var sampleResult = new TicketUpdateResult
     {
@@ -122,6 +128,147 @@ if (args.Any(a => a.Equals("--test-email", StringComparison.OrdinalIgnoreCase)))
     Console.ResetColor();
     return 1;
 }
+
+if (TryGetCliOptionValue(args, "--retry-email", out var retryTicketArg))
+{
+    var ticketNumbers = (retryTicketArg ?? "")
+        .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
+    if (ticketNumbers.Count == 0)
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine("[RETRY-EMAIL] กรุณาระบุ TicketNumber หลัง --retry-email");
+        Console.WriteLine("ตัวอย่าง: dotnet run -- --retry-email TASK1766641");
+        Console.WriteLine("         dotnet run -- --retry-email TASK1766641,ITASK0797013");
+        Console.WriteLine("         dotnet run -- --retry-email TASK1766641 --type error --to someone@example.com --force");
+        Console.ResetColor();
+        return 1;
+    }
+
+    TryGetCliOptionValue(args, "--to", out var retryToOverride);
+    TryGetCliOptionValue(args, "--type", out var retryTypeArg);
+    TryGetCliOptionValue(args, "--summary", out var summaryFileOverride);
+    var forceResend = args.Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase));
+
+    var retryType = string.IsNullOrWhiteSpace(retryTypeArg) ? "auto" : retryTypeArg.Trim().ToLowerInvariant();
+    if (retryType is not ("auto" or "error" or "ack"))
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine($"[RETRY-EMAIL] ค่า --type '{retryTypeArg}' ไม่ถูกต้อง (รองรับเฉพาะ: auto, error, ack)");
+        Console.ResetColor();
+        return 1;
+    }
+
+    using var retryEmailService = new LogicAppEmailService(settings.EmailNotification);
+    if (!retryEmailService.IsConfigured)
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine("[RETRY-EMAIL] ยังไม่ได้ตั้งค่า 'EmailNotification.LogicAppUrl' ใน appsettings.json");
+        Console.ResetColor();
+        return 1;
+    }
+
+    return await RunManualRetryEmailAsync(
+        ticketNumbers,
+        retryType,
+        retryToOverride,
+        summaryFileOverride,
+        forceResend,
+        settings,
+        retryEmailService);
+}
+
+if (TryGetCliOptionValue(args, "--send-ack", out var sendAckTicketArg) ||
+    TryGetCliOptionValue(args, "--ack-email", out sendAckTicketArg))
+{
+    var ticketNumbers = (sendAckTicketArg ?? "")
+        .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
+    if (ticketNumbers.Count == 0)
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine("[SEND-ACK] กรุณาระบุ TicketNumber หลัง --send-ack (รองรับทั้ง sc_task และ incident_task)");
+        Console.WriteLine("ตัวอย่าง: dotnet run -- --send-ack TASK1766641");
+        Console.WriteLine("         dotnet run -- --send-ack ITASK0797013");
+        Console.WriteLine("         dotnet run -- --send-ack TASK1766641,ITASK0797013 --headless");
+        Console.WriteLine("         dotnet run -- --send-ack TASK1766641 --to someone@example.com --dry-run");
+        Console.ResetColor();
+        return 1;
+    }
+
+    TryGetCliOptionValue(args, "--to", out var sendAckToOverride);
+    TryGetCliOptionValue(args, "--table", out var sendAckTableOverride);
+    var sendAckDryRun = args.Any(a => a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase));
+    bool? sendAckHeadlessOverride = args.Any(a => a.Equals("--headless", StringComparison.OrdinalIgnoreCase))
+        ? true
+        : args.Any(a => a.Equals("--visible", StringComparison.OrdinalIgnoreCase))
+            ? false
+            : null;
+
+    using var sendAckEmailService = new LogicAppEmailService(settings.EmailNotification);
+    if (!sendAckDryRun && !sendAckEmailService.IsConfigured)
+    {
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine("[SEND-ACK] ยังไม่ได้ตั้งค่า 'EmailNotification.LogicAppUrl' ใน appsettings.json");
+        Console.ResetColor();
+        return 1;
+    }
+
+    var ackCfg = settings.AutoStartAssignedTasks.AcknowledgmentEmail;
+    var cursorDrafter = new CursorEmailDrafterService(
+        ackCfg,
+        settings.LogDirectory,
+        settings.AdditionalThaiHolidays);
+    var manualAckResults = new List<TicketUpdateResult>();
+
+    await using (var browserManager = new PlaywrightBrowserManager(settings))
+    {
+        var page = await browserManager.LaunchAndGetPageAsync(sendAckHeadlessOverride);
+        var authService = new ServiceNowAuthService(settings, browserManager);
+        var updater = new ServiceNowTicketUpdater(settings, authService);
+
+        page = await authService.EnsureAuthenticatedAsync(page);
+
+        foreach (var ticketNumber in ticketNumbers)
+        {
+            var extractResult = await updater.ExtractTicketForAcknowledgmentEmailAsync(
+                page,
+                ticketNumber,
+                sendAckTableOverride);
+            manualAckResults.Add(extractResult);
+
+            if (!extractResult.IsSuccess)
+            {
+                continue;
+            }
+
+            await DraftAndSendJob1AcknowledgmentEmailAsync(
+                extractResult,
+                extractResult.NotificationContext?.ShortDescription,
+                ackCfg,
+                cursorDrafter,
+                sendAckEmailService,
+                recipientOverride: sendAckToOverride,
+                ignoreMainTaskCheck: true,
+                dryRun: sendAckDryRun);
+        }
+    }
+
+    if (manualAckResults.Count > 0)
+    {
+        await WriteExecutionSummaryAsync(settings.LogDirectory, manualAckResults);
+    }
+
+    var allManualAckOk = sendAckDryRun
+        ? manualAckResults.All(r => r.IsSuccess && string.IsNullOrWhiteSpace(r.AcknowledgmentEmailError))
+        : manualAckResults.All(r => r.IsSuccess && r.AcknowledgmentEmailSent);
+
+    return allManualAckOk ? 0 : 1;
+}
 var fileArg = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal) && File.Exists(a));
 var isFileMode = fileArg is not null ||
                  (args.Length == 0 && settings.ExecutionMode.Equals("FromFile", StringComparison.OrdinalIgnoreCase));
@@ -177,6 +324,11 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
     var authService = new ServiceNowAuthService(settings, browserManager);
     var discoveryService = new ServiceNowTicketDiscoveryService(settings, authService);
     var updater = new ServiceNowTicketUpdater(settings, authService);
+    using LogicAppEmailService? errorEmailService =
+        settings.EmailNotification.NotifyAssignedToOnError &&
+        !string.IsNullOrWhiteSpace(settings.EmailNotification.LogicAppUrl)
+            ? new LogicAppEmailService(settings.EmailNotification)
+            : null;
 
     page = await authService.EnsureAuthenticatedAsync(page);
 
@@ -188,7 +340,13 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
 
         foreach (var ticket in fileTickets)
         {
-            results.Add(await updater.UpdateTicketAsync(page, ticket));
+            var updateResult = await updater.UpdateTicketAsync(page, ticket);
+            results.Add(updateResult);
+
+            if (!updateResult.IsSuccess && errorEmailService is not null)
+            {
+                await NotifyAssignedToOnTicketErrorAsync(updateResult, settings, errorEmailService);
+            }
         }
     }
     else
@@ -204,11 +362,12 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
             var targetFriday = ServiceNowDateHelper.CalculateNthUpcomingFriday(
                 DateTime.Now,
                 job1Cfg.UpcomingFridayOccurrence,
-                job1Cfg.DefaultDueTime);
+                job1Cfg.DefaultDueTime,
+                settings.AdditionalThaiHolidays);
             var previewFridayStr = ServiceNowDateHelper.FormatForServiceNow(targetFriday, "yyyy-MM-dd HH:mm:ss");
 
             CursorEmailDrafterService? cursorDrafter = ackEmailCfg.Enabled
-                ? new CursorEmailDrafterService(ackEmailCfg, settings.LogDirectory)
+                ? new CursorEmailDrafterService(ackEmailCfg, settings.LogDirectory, settings.AdditionalThaiHolidays)
                 : null;
             using LogicAppEmailService? job1EmailService = ackEmailCfg.Enabled
                 ? new LogicAppEmailService(settings.EmailNotification)
@@ -283,7 +442,11 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                     var updateResult = await updater.UpdateTicketAsync(page, updateItem);
                     results.Add(updateResult);
 
-                    if (ackEmailCfg.Enabled &&
+                    if (!updateResult.IsSuccess && errorEmailService is not null)
+                    {
+                        await NotifyAssignedToOnTicketErrorAsync(updateResult, settings, errorEmailService);
+                    }
+                    else if (ackEmailCfg.Enabled &&
                         cursorDrafter is not null &&
                         job1EmailService is not null &&
                         updateResult.IsSuccess &&
@@ -354,7 +517,13 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                         ProcessCloseNotesDirective = true
                     };
 
-                    results.Add(await updater.UpdateTicketAsync(page, uatItem));
+                    var uatResult = await updater.UpdateTicketAsync(page, uatItem);
+                    results.Add(uatResult);
+
+                    if (!uatResult.IsSuccess && errorEmailService is not null)
+                    {
+                        await NotifyAssignedToOnTicketErrorAsync(uatResult, settings, errorEmailService);
+                    }
                 }
             }
         }
@@ -429,7 +598,13 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                                 : job3Cfg.WorkNotesTemplate
                         };
 
-                        results.Add(await updater.UpdateTicketAsync(page, updateItem));
+                        var extendResult = await updater.UpdateTicketAsync(page, updateItem);
+                        results.Add(extendResult);
+
+                        if (!extendResult.IsSuccess && errorEmailService is not null)
+                        {
+                            await NotifyAssignedToOnTicketErrorAsync(extendResult, settings, errorEmailService);
+                        }
                     }
                 }
                 else
@@ -482,22 +657,98 @@ if (settings.EmailNotification.Enabled &&
 
 return results.All(r => r.IsSuccess) ? 0 : 1;
 
+static async Task NotifyAssignedToOnTicketErrorAsync(
+    TicketUpdateResult failedResult,
+    AppSettings settings,
+    LogicAppEmailService emailService,
+    string? recipientOverride = null)
+{
+    var recipient = !string.IsNullOrWhiteSpace(recipientOverride)
+        ? recipientOverride.Trim()
+        : !string.IsNullOrWhiteSpace(failedResult.NotificationContext?.AssignedToEmail)
+            ? failedResult.NotificationContext.AssignedToEmail.Trim()
+            : settings.EmailNotification.Tos?.Trim();
+
+    failedResult.ErrorNotificationEmailTo = string.IsNullOrWhiteSpace(recipient) ? null : recipient;
+
+    if (string.IsNullOrWhiteSpace(recipient))
+    {
+        failedResult.ErrorNotificationEmailError =
+            "ไม่พบอีเมลของ Assigned To และไม่ได้ตั้งค่า EmailNotification.Tos สำรองไว้";
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine(
+            $"[EMAIL]  ข้ามการส่งอีเมลแจ้งเตือน Error เคส {failedResult.TicketNumber}: {failedResult.ErrorNotificationEmailError}");
+        Console.ResetColor();
+        return;
+    }
+
+    var ticketUrl = !string.IsNullOrWhiteSpace(failedResult.NotificationContext?.TicketUrl)
+        ? failedResult.NotificationContext.TicketUrl
+        : !string.IsNullOrWhiteSpace(failedResult.TableName) && failedResult.TableName != "unknown"
+            ? ServiceNowRouteHelper.BuildTicketDirectUrl(
+                settings.ServiceNowBaseUrl,
+                failedResult.TableName,
+                failedResult.TicketNumber)
+            : null;
+
+    Console.WriteLine(
+        $"[EMAIL]  กำลังส่งอีเมลแจ้งเตือนดำเนินการไม่สำเร็จ เคส {failedResult.TicketNumber} ไปยัง Assigned To: {recipient}...");
+
+    var sendResult = await emailService.SendTicketErrorNotificationAsync(
+        failedResult,
+        recipientEmail: recipient,
+        ticketUrl: ticketUrl,
+        attachScreenshot: settings.EmailNotification.AttachErrorScreenshot);
+
+    if (sendResult.IsSuccess)
+    {
+        failedResult.ErrorNotificationEmailSent = true;
+        failedResult.ErrorNotificationEmailError = null;
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine(
+            $"[EMAIL]  ส่งอีเมลแจ้งเตือน Error เคส {failedResult.TicketNumber} ไปยัง {recipient} สำเร็จ! (HTTP {sendResult.StatusCode})");
+        Console.ResetColor();
+    }
+    else
+    {
+        failedResult.ErrorNotificationEmailError = sendResult.ErrorMessage;
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine(
+            $"[EMAIL]  ส่งอีเมลแจ้งเตือน Error เคส {failedResult.TicketNumber} ไม่สำเร็จ: {sendResult.ErrorMessage}");
+        if (!string.IsNullOrWhiteSpace(sendResult.ResponseBody))
+        {
+            Console.WriteLine($"[EMAIL]  Response: {sendResult.ResponseBody}");
+        }
+        Console.ResetColor();
+    }
+}
+
 static async Task DraftAndSendJob1AcknowledgmentEmailAsync(
     TicketUpdateResult updateResult,
     string? discoveredShortDescription,
     Job1AcknowledgmentEmailSettings ackCfg,
     CursorEmailDrafterService cursorDrafter,
-    LogicAppEmailService emailService)
+    LogicAppEmailService emailService,
+    string? recipientOverride = null,
+    bool ignoreMainTaskCheck = false,
+    bool dryRun = false)
 {
     if (ackCfg.RequireMainTask && updateResult.NotificationContext?.IsMainTask != true)
     {
         var reason = updateResult.NotificationContext?.IsMainTask == false
             ? "Main Task = false"
             : "ไม่พบฟิลด์ Main Task บนหน้าฟอร์ม";
-        Console.ForegroundColor = ConsoleColor.Cyan;
-        Console.WriteLine($"[EMAIL]  ข้ามการ Draft/ส่งอีเมลเคส {updateResult.TicketNumber}: เฉพาะ Main Task เท่านั้น ({reason})");
+        if (!ignoreMainTaskCheck)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine($"[EMAIL]  ข้ามการ Draft/ส่งอีเมลเคส {updateResult.TicketNumber}: เฉพาะ Main Task เท่านั้น ({reason})");
+            Console.ResetColor();
+            return;
+        }
+
+        Console.ForegroundColor = ConsoleColor.DarkYellow;
+        Console.WriteLine($"[EMAIL]  หมายเหตุ: เคส {updateResult.TicketNumber} ({reason}) แต่รันโหมด Manual จึงดำเนินการส่งต่อ");
         Console.ResetColor();
-        return;
     }
 
     var draft = await cursorDrafter.DraftAcknowledgmentEmailAsync(updateResult, discoveredShortDescription);
@@ -518,7 +769,18 @@ static async Task DraftAndSendJob1AcknowledgmentEmailAsync(
         Console.WriteLine($"[DRAFT]  บันทึกสำเนา Draft Email ไว้ที่: {draft.DraftFilePath}");
     }
 
-    var resolvedTos = ResolveJob1Recipients(updateResult.NotificationContext, ackCfg, out var recipientNote);
+    string resolvedTos;
+    string recipientNote;
+    if (!string.IsNullOrWhiteSpace(recipientOverride))
+    {
+        resolvedTos = recipientOverride.Trim();
+        recipientNote = " (--to override)";
+    }
+    else
+    {
+        resolvedTos = ResolveJob1Recipients(updateResult.NotificationContext, ackCfg, out recipientNote);
+    }
+
     var resolvedBccs = ResolveJob1Bccs(updateResult.NotificationContext, ackCfg);
     updateResult.AcknowledgmentEmailTo = resolvedTos;
     updateResult.AcknowledgmentEmailBcc = string.IsNullOrWhiteSpace(resolvedBccs) ? null : resolvedBccs;
@@ -534,6 +796,16 @@ static async Task DraftAndSendJob1AcknowledgmentEmailAsync(
     }
 
     var bccLog = string.IsNullOrWhiteSpace(resolvedBccs) ? "" : $" | BCC: {resolvedBccs}";
+    if (dryRun)
+    {
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine($"[DRY-RUN] เตรียมส่งอีเมลแจ้งรับทราบเคส {updateResult.TicketNumber} ไปยัง: {resolvedTos}{recipientNote}{bccLog}");
+        Console.WriteLine($"[DRY-RUN] Subject: {draft.Subject}");
+        Console.WriteLine("[DRY-RUN] ข้ามการยิง Azure Logic App (ไม่ได้ส่งอีเมลจริง)");
+        Console.ResetColor();
+        return;
+    }
+
     Console.WriteLine($"[EMAIL]  กำลังส่งอีเมลแจ้งรับทราบเคส {updateResult.TicketNumber} ไปยัง: {resolvedTos}{recipientNote}{bccLog}");
     Console.WriteLine($"[EMAIL]  Subject: {draft.Subject}");
 
@@ -547,6 +819,7 @@ static async Task DraftAndSendJob1AcknowledgmentEmailAsync(
     if (sendResult.IsSuccess)
     {
         updateResult.AcknowledgmentEmailSent = true;
+        updateResult.AcknowledgmentEmailError = null;
         Console.ForegroundColor = ConsoleColor.Green;
         Console.WriteLine($"[EMAIL]  ส่งอีเมลแจ้งรับทราบเคส {updateResult.TicketNumber} สำเร็จ! (HTTP {sendResult.StatusCode})");
         Console.ResetColor();
@@ -675,4 +948,258 @@ static async Task<string> WriteExecutionSummaryAsync(string logDirectory, IReadO
     await File.WriteAllTextAsync(summaryPath, summaryJson, Encoding.UTF8);
     Console.WriteLine($"[LOG] บันทึกรายงานสรุปผลไว้ที่: {summaryPath}");
     return summaryPath;
+}
+
+static bool TryGetCliOptionValue(string[] args, string optionName, out string? value)
+{
+    var prefix = optionName + "=";
+    for (var i = 0; i < args.Length; i++)
+    {
+        var arg = args[i];
+        if (arg.Equals(optionName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                value = args[i + 1].Trim();
+            }
+            else
+            {
+                value = null;
+            }
+            return true;
+        }
+
+        if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            value = arg[prefix.Length..].Trim();
+            return true;
+        }
+    }
+
+    value = null;
+    return false;
+}
+
+static async Task<int> RunManualRetryEmailAsync(
+    IReadOnlyList<string> ticketNumbers,
+    string retryType,
+    string? recipientOverride,
+    string? summaryFileOverride,
+    bool forceResend,
+    AppSettings settings,
+    LogicAppEmailService emailService)
+{
+    var summaryFiles = new List<string>();
+    if (!string.IsNullOrWhiteSpace(summaryFileOverride))
+    {
+        var fullOverridePath = Path.GetFullPath(summaryFileOverride);
+        if (!File.Exists(fullOverridePath))
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[RETRY-EMAIL] ไม่พบไฟล์ Summary ที่ระบุ: {fullOverridePath}");
+            Console.ResetColor();
+            return 1;
+        }
+
+        summaryFiles.Add(fullOverridePath);
+    }
+    else
+    {
+        var logDir = Path.GetFullPath(string.IsNullOrWhiteSpace(settings.LogDirectory) ? "./logs" : settings.LogDirectory);
+        if (!Directory.Exists(logDir))
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[RETRY-EMAIL] ไม่พบโฟลเดอร์ Log: {logDir}");
+            Console.ResetColor();
+            return 1;
+        }
+
+        summaryFiles.AddRange(
+            Directory.GetFiles(logDir, "summary_*.json", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .ThenByDescending(Path.GetFileName, StringComparer.OrdinalIgnoreCase));
+
+        if (summaryFiles.Count == 0)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[RETRY-EMAIL] ไม่พบไฟล์ summary_*.json ใน {logDir}");
+            Console.ResetColor();
+            return 1;
+        }
+    }
+
+    var readOptions = new JsonSerializerOptions
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+    var writeOptions = new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    var loadedSummaries = new Dictionary<string, List<TicketUpdateResult>>(StringComparer.OrdinalIgnoreCase);
+    var modifiedSummaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    async Task<List<TicketUpdateResult>?> LoadSummaryListAsync(string path)
+    {
+        if (loadedSummaries.TryGetValue(path, out var cached))
+        {
+            return cached;
+        }
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(path, Encoding.UTF8);
+            var list = JsonSerializer.Deserialize<List<TicketUpdateResult>>(json, readOptions);
+            if (list is not null)
+            {
+                loadedSummaries[path] = list;
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkYellow;
+            Console.WriteLine($"[RETRY-EMAIL][WARN] อ่านไฟล์ {Path.GetFileName(path)} ไม่ได้: {ex.Message}");
+            Console.ResetColor();
+            return null;
+        }
+    }
+
+    var cursorDrafter = new CursorEmailDrafterService(
+        settings.AutoStartAssignedTasks.AcknowledgmentEmail,
+        settings.LogDirectory,
+        settings.AdditionalThaiHolidays);
+
+    var allSucceeded = true;
+
+    foreach (var ticketNumber in ticketNumbers)
+    {
+        Console.WriteLine();
+        Console.WriteLine($"[RETRY-EMAIL] ค้นหาข้อมูลล่าสุดของเคส '{ticketNumber}' จากไฟล์ summary_*.json...");
+
+        string? matchedPath = null;
+        TicketUpdateResult? matchedRecord = null;
+
+        foreach (var summaryPath in summaryFiles)
+        {
+            var list = await LoadSummaryListAsync(summaryPath);
+            if (list is null || list.Count == 0)
+            {
+                continue;
+            }
+
+            var candidate = list.LastOrDefault(r =>
+                r.TicketNumber.Equals(ticketNumber, StringComparison.OrdinalIgnoreCase))
+                ?? list.LastOrDefault(r =>
+                    !string.IsNullOrWhiteSpace(r.NotificationContext?.IncidentNumber) &&
+                    r.NotificationContext.IncidentNumber.Equals(ticketNumber, StringComparison.OrdinalIgnoreCase));
+
+            if (candidate is not null)
+            {
+                matchedPath = summaryPath;
+                matchedRecord = candidate;
+                break;
+            }
+        }
+
+        if (matchedRecord is null || matchedPath is null)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[RETRY-EMAIL] ไม่พบข้อมูลเคส '{ticketNumber}' ในไฟล์ summary_*.json");
+            Console.ResetColor();
+            allSucceeded = false;
+            continue;
+        }
+
+        Console.WriteLine(
+            $"[RETRY-EMAIL] พบเคส {matchedRecord.TicketNumber} (Job: {matchedRecord.JobName ?? "-"}, IsSuccess: {matchedRecord.IsSuccess}) ในไฟล์: {Path.GetFileName(matchedPath)}");
+
+        var resolvedType = retryType;
+        if (resolvedType == "auto")
+        {
+            if (!matchedRecord.IsSuccess || !string.IsNullOrWhiteSpace(matchedRecord.ErrorNotificationEmailError))
+            {
+                resolvedType = "error";
+            }
+            else if (matchedRecord.IsSuccess && !matchedRecord.IsSkipped)
+            {
+                resolvedType = "ack";
+            }
+            else
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine(
+                    $"[RETRY-EMAIL] เคส {matchedRecord.TicketNumber} อยู่ในสถานะ Skipped จึงไม่มีอีเมลที่ต้องส่งซ้ำ (หากต้องการบังคับส่งให้ระบุ --type error หรือ --type ack)");
+                Console.ResetColor();
+                continue;
+            }
+        }
+
+        if (resolvedType == "error")
+        {
+            if (matchedRecord.ErrorNotificationEmailSent && !forceResend)
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine(
+                    $"[RETRY-EMAIL] ข้ามเคส {matchedRecord.TicketNumber}: ส่งอีเมลแจ้งเตือน Error สำเร็จไปแล้วก่อนหน้านี้ (หากต้องการส่งซ้ำให้เพิ่ม --force)");
+                Console.ResetColor();
+                continue;
+            }
+
+            matchedRecord.ErrorNotificationEmailSent = false;
+            await NotifyAssignedToOnTicketErrorAsync(
+                matchedRecord,
+                settings,
+                emailService,
+                recipientOverride);
+
+            modifiedSummaryPaths.Add(matchedPath);
+            if (!matchedRecord.ErrorNotificationEmailSent)
+            {
+                allSucceeded = false;
+            }
+        }
+        else if (resolvedType == "ack")
+        {
+            if (matchedRecord.AcknowledgmentEmailSent && !forceResend)
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine(
+                    $"[RETRY-EMAIL] ข้ามเคส {matchedRecord.TicketNumber}: ส่งอีเมลแจ้งรับทราบเคสสำเร็จไปแล้วก่อนหน้านี้ (หากต้องการส่งซ้ำให้เพิ่ม --force)");
+                Console.ResetColor();
+                continue;
+            }
+
+            matchedRecord.AcknowledgmentEmailSent = false;
+            await DraftAndSendJob1AcknowledgmentEmailAsync(
+                matchedRecord,
+                matchedRecord.NotificationContext?.ShortDescription,
+                settings.AutoStartAssignedTasks.AcknowledgmentEmail,
+                cursorDrafter,
+                emailService,
+                recipientOverride);
+
+            modifiedSummaryPaths.Add(matchedPath);
+            if (!matchedRecord.AcknowledgmentEmailSent)
+            {
+                allSucceeded = false;
+            }
+        }
+    }
+
+    foreach (var modifiedPath in modifiedSummaryPaths)
+    {
+        if (loadedSummaries.TryGetValue(modifiedPath, out var updatedList))
+        {
+            var updatedJson = JsonSerializer.Serialize(updatedList, writeOptions);
+            await File.WriteAllTextAsync(modifiedPath, updatedJson, Encoding.UTF8);
+            Console.WriteLine($"[RETRY-EMAIL] อัปเดตสถานะการส่งอีเมลลงไฟล์แล้ว: {modifiedPath}");
+        }
+    }
+
+    return allSucceeded ? 0 : 1;
 }

@@ -157,6 +157,42 @@ dotnet run -- .\tickets.csv
 ]
 ```
 
+### 4. โหมด Manual ส่งอีเมลซ้ำด้วย TicketNumber (`--retry-email`)
+ใช้สำหรับส่งอีเมลซ้ำแบบ Manual (ไม่เปิด Chrome) โดยดึงข้อมูลเคสล่าสุดจากไฟล์ `./logs/summary_*.json` และอัปเดตสถานะการส่งกลับลงในไฟล์ Summary ให้อัตโนมัติ
+
+```powershell
+# ส่งอีเมลซ้ำสำหรับเคสเดียว (ตรวจจับประเภทอีเมลอัตโนมัติ: Error Notification หรือ Acknowledgment Email)
+dotnet run -- --retry-email TASK1766641
+
+# ส่งอีเมลซ้ำพร้อมกันหลายเคส (คั่นด้วยเครื่องหมายจุลภาค)
+dotnet run -- --retry-email TASK1766641,ITASK0797013
+
+# ระบุตัวเลือกเพิ่มเติม
+dotnet run -- --retry-email TASK1766641 --type error                  # บังคับส่งอีเมลแจ้งเตือน Error (error | ack | auto)
+dotnet run -- --retry-email TASK1766641 --to someone@example.com      # เปลี่ยนผู้รับอีเมลเฉพาะรอบนี้
+dotnet run -- --retry-email TASK1766641 --summary .\logs\summary_20261222_101318.json  # ระบุไฟล์ Summary เอง
+dotnet run -- --retry-email TASK1766641 --force                       # บังคับส่งซ้ำแม้ในไฟล์ระบุว่าส่งสำเร็จแล้ว
+```
+
+### 5. โหมด Manual ส่ง Acknowledgment Email ทั้ง `sc_task` และ `incident_task` (`--send-ack`)
+ใช้สำหรับเปิดดึงข้อมูลจริงจาก ServiceNow แบบ Read-Only (ไม่แก้ไข State หรือ Due Date บนฟอร์ม) แล้วให้ Cursor CLI ช่วย Draft และส่ง Acknowledgment Email แบบ Manual (รองรับทั้ง `sc_task` โดยดึงผู้รับจาก `sc_req_item.request.requested_for` / `Opened by` และ `incident_task` โดยดึงจาก `Raised For` / `Raised By`)
+
+```powershell
+# ส่ง Acknowledgment Email สำหรับ sc_task
+dotnet run -- --send-ack TASK1766641
+
+# ส่ง Acknowledgment Email สำหรับ incident_task
+dotnet run -- --send-ack ITASK0797013
+
+# ส่งพร้อมกันหลายเคส (ผสมทั้ง sc_task และ incident_task ได้) แบบซ่อนหน้าต่าง Chrome
+dotnet run -- --send-ack TASK1766641,ITASK0797013 --headless
+
+# ตัวเลือกเสริม
+dotnet run -- --send-ack TASK1766641 --dry-run                        # ทดสอบดึงข้อมูล + Draft Email + แสดงผู้รับ โดยยังไม่ส่งจริง
+dotnet run -- --send-ack TASK1766641 --to someone@example.com         # เปลี่ยนผู้รับอีเมลเฉพาะรอบนี้
+dotnet run -- --send-ack TASK1766641 --table sc_task                  # ระบุชื่อตารางเองกรณี Prefix ไม่ตรงกับค่าเริ่มต้น
+```
+
 ---
 
 ## การตั้งเวลาทำงานอัตโนมัติ (Windows Task Scheduler)

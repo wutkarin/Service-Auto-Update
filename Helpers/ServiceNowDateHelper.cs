@@ -82,21 +82,31 @@ public static class ServiceNowDateHelper
     /// <summary>
     /// คำนวณวันครบกำหนดใหม่สำหรับการต่ออายุ:
     /// บวก extendByDays ต่อจาก Due Date เดิม (แต่ถ้าเวลาเดิมเลยกำหนดไปแล้ว ให้บวก extendByDays นับจากเวลาปัจจุบัน)
+    /// และหากตรงวันเสาร์-อาทิตย์หรือวันหยุดนักขัตฤกษ์ไทย จะเลื่อนเป็นวันทำการถัดไปโดยอัตโนมัติ
     /// </summary>
-    public static DateTime CalculateExtendedDueDate(DateTime currentDueDate, int extendByDays, DateTime now)
+    public static DateTime CalculateExtendedDueDate(
+        DateTime currentDueDate,
+        int extendByDays,
+        DateTime now,
+        IEnumerable<string>? additionalThaiHolidays = null)
     {
         var baseTime = currentDueDate < now ? now : currentDueDate;
-        return baseTime.AddDays(extendByDays);
+        var candidate = baseTime.AddDays(extendByDays);
+        return ThaiHolidayCalendar.AdjustToNextBusinessDay(candidate, additionalThaiHolidays);
     }
 
     /// <summary>
     /// คำนวณ "วันศุกร์ที่ N ที่จะถึงนับจากวันปัจจุบัน" พร้อมกำหนดเวลา (เช่น 17:00:00)
+    /// และตรวจสอบปฏิทินวันหยุดไทย: หากตรงวันหยุดนักขัตฤกษ์ไทย จะเลื่อนเป็นวันทำการถัดไปโดยอัตโนมัติ
     /// ตัวอย่าง:
     /// - วันเสาร์ 2026-12-05 -> ศุกร์ที่ 1 = 2026-12-11, ศุกร์ที่ 2 = 2026-12-18
-    /// - วันพฤหัส 2026-12-10 -> ศุกร์ที่ 1 = 2026-12-11, ศุกร์ที่ 2 = 2026-12-18
-    /// - วันศุกร์ 2026-12-11 -> ศุกร์ที่ 1 ที่จะถึง = 2026-12-18, ศุกร์ที่ 2 ที่จะถึง = 2026-12-25
+    /// - วันอังคาร 2026-12-22 -> ศุกร์ที่ 2 = 2027-01-01 (วันขึ้นปีใหม่) -> เลื่อนเป็นวันทำการถัดไป 2027-01-04 17:00:00
     /// </summary>
-    public static DateTime CalculateNthUpcomingFriday(DateTime referenceDate, int occurrence, string timeOfDay = "17:00:00")
+    public static DateTime CalculateNthUpcomingFriday(
+        DateTime referenceDate,
+        int occurrence,
+        string timeOfDay = "17:00:00",
+        IEnumerable<string>? additionalThaiHolidays = null)
     {
         var n = Math.Max(1, occurrence);
         var daysUntilFirstFriday = ((int)DayOfWeek.Friday - (int)referenceDate.DayOfWeek + 7) % 7;
@@ -114,7 +124,8 @@ public static class ServiceNowDateHelper
             parsedTime = new TimeSpan(17, 0, 0);
         }
 
-        return targetDate.Add(parsedTime);
+        var candidate = targetDate.Add(parsedTime);
+        return ThaiHolidayCalendar.AdjustToNextBusinessDay(candidate, additionalThaiHolidays);
     }
 
     public static string FormatForServiceNow(DateTime dateTime, string? serviceNowOrDotNetFormat)

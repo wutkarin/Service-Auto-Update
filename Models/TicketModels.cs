@@ -70,5 +70,8 @@ public sealed class TicketUpdateResult
     public string? AcknowledgmentEmailSubject { get; set; }
     public string? AcknowledgmentEmailDraftPath { get; set; }
     public string? AcknowledgmentEmailError { get; set; }
+    public bool ErrorNotificationEmailSent { get; set; }
+    public string? ErrorNotificationEmailTo { get; set; }
+    public string? ErrorNotificationEmailError { get; set; }
     public DateTimeOffset ProcessedAt { get; init; } = DateTimeOffset.Now;
 }

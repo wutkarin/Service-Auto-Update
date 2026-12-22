@@ -60,14 +60,108 @@ public sealed class ServiceNowTicketUpdater
         _authService = authService;
     }
 
+    /// <summary>
+    /// โหมด Read-Only: เปิดหน้าเคส (sc_task / incident_task) เพื่อดึงข้อมูล State, DueDate และ NotificationContext
+    /// สำหรับใช้ส่ง Acknowledgment Email แบบ Manual โดยไม่แก้ไขข้อมูลใดๆ บน ServiceNow
+    /// </summary>
+    public async Task<TicketUpdateResult> ExtractTicketForAcknowledgmentEmailAsync(
+        IPage page,
+        string ticketNumber,
+        string? explicitTableName = null)
+    {
+        ticketNumber = ticketNumber.Trim();
+        var tableName = !string.IsNullOrWhiteSpace(explicitTableName)
+            ? explicitTableName.Trim()
+            : ServiceNowRouteHelper.ResolveTableName(ticketNumber, _settings.TicketPrefixTableMap);
+        var dateFieldName = ServiceNowRouteHelper.ResolveDateFieldName(tableName, _settings.TaskTableTargets);
+        var targetUrl = ServiceNowRouteHelper.BuildTicketDirectUrl(_settings.ServiceNowBaseUrl, tableName, ticketNumber);
+
+        string? currentState = null;
+        string? currentDateValue = null;
+        TicketNotificationContext? notificationContext = null;
+
+        try
+        {
+            Console.WriteLine("-------------------------------------------------------------------------");
+            Console.WriteLine($"[MANUAL-ACK] กำลังเปิดเคส {ticketNumber} (Table: {tableName}) เพื่อดึงข้อมูลส่ง Acknowledgment Email...");
+            Console.WriteLine($"[URL]        {targetUrl}");
+
+            var formFrame = await NavigateToTicketFormAsync(page, targetUrl);
+            await VerifyTicketRecordLoadedAsync(formFrame, ticketNumber, tableName);
+
+            currentState = await ReadCurrentStateDisplayAsync(formFrame, tableName);
+            try
+            {
+                var (_, inspection) = await PrepareAndInspectDateFieldAsync(formFrame, tableName, dateFieldName);
+                if (!string.IsNullOrWhiteSpace(inspection.CurrentValue))
+                {
+                    currentDateValue = inspection.CurrentValue.Trim();
+                }
+            }
+            catch
+            {
+                // ไม่บังคับต้องมีค่าวันที่เดิมในโหมด Manual ส่งอีเมล
+            }
+
+            notificationContext = await TryExtractNotificationContextAsync(
+                formFrame,
+                tableName,
+                targetUrl,
+                ticketNumber);
+
+            return new TicketUpdateResult
+            {
+                JobName = $"Manual_SendAckEmail ({tableName})",
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                DateFieldName = dateFieldName,
+                PreviousState = currentState,
+                TargetState = string.IsNullOrWhiteSpace(currentState) ? "Work In Progress" : currentState,
+                PreviousDueDate = currentDateValue,
+                DueDate = currentDateValue,
+                IsSuccess = true,
+                NotificationContext = notificationContext
+            };
+        }
+        catch (Exception ex)
+        {
+            var screenshotPath = await CaptureErrorScreenshotAsync(page, ticketNumber);
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"[ERROR]  ไม่สามารถดึงข้อมูลเคส {ticketNumber} ได้: {ex.Message}");
+            if (screenshotPath is not null)
+            {
+                Console.WriteLine($"[ERROR]  บันทึกภาพหน้าจอไว้ที่: {screenshotPath}");
+            }
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = $"Manual_SendAckEmail ({tableName})",
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                DateFieldName = dateFieldName,
+                PreviousState = currentState,
+                TargetState = currentState,
+                PreviousDueDate = currentDateValue,
+                DueDate = currentDateValue,
+                IsSuccess = false,
+                ErrorMessage = ex.Message,
+                ScreenshotPath = screenshotPath,
+                NotificationContext = notificationContext
+            };
+        }
+    }
+
     public async Task<TicketUpdateResult> UpdateTicketAsync(IPage page, TicketUpdateItem item)
     {
         var ticketNumber = item.TicketNumber.Trim();
         var tableName = "unknown";
         var dateFieldName = "due_date";
+        string? targetUrl = null;
         string? previousState = null;
         string? previousDateValue = null;
         string? appliedDateValue = item.DueDate;
+        TicketNotificationContext? notificationContext = null;
 
         try
         {
@@ -90,7 +184,7 @@ public sealed class ServiceNowTicketUpdater
                 ? item.DateFieldName.Trim()
                 : ServiceNowRouteHelper.ResolveDateFieldName(tableName, _settings.TaskTableTargets);
 
-            var targetUrl = ServiceNowRouteHelper.BuildTicketDirectUrl(_settings.ServiceNowBaseUrl, tableName, ticketNumber);
+            targetUrl = ServiceNowRouteHelper.BuildTicketDirectUrl(_settings.ServiceNowBaseUrl, tableName, ticketNumber);
 
             Console.WriteLine("-------------------------------------------------------------------------");
             var jobPrefix = string.IsNullOrWhiteSpace(item.JobName) ? "" : $"[{item.JobName}] ";
@@ -123,6 +217,23 @@ public sealed class ServiceNowTicketUpdater
                 };
             }
 
+            // ดึงข้อมูลรายละเอียดเคส (สำหรับ Draft Email หรือแจ้งเตือน Error หา Assigned To)
+            if (item.ExtractNotificationContext)
+            {
+                notificationContext = await TryExtractNotificationContextAsync(
+                    formFrame,
+                    tableName,
+                    targetUrl,
+                    ticketNumber);
+            }
+            else if (_settings.EmailNotification.NotifyAssignedToOnError)
+            {
+                notificationContext = await TryExtractAssignedToContextAsync(
+                    formFrame,
+                    tableName,
+                    targetUrl);
+            }
+
             // กรณีโหมดอ่านคำสั่ง [Resolved] / [Cancel] จาก close_notes (สำหรับเคส UAT ค้างเกิน 7 วัน)
             if (item.ProcessCloseNotesDirective)
             {
@@ -134,17 +245,6 @@ public sealed class ServiceNowTicketUpdater
                     tableName,
                     ticketNumber,
                     previousState);
-            }
-
-            // ดึงข้อมูลรายละเอียดเคส (Short Description, Description, Raised By, Raised For และอีเมล) ก่อนกดบันทึก
-            TicketNotificationContext? notificationContext = null;
-            if (item.ExtractNotificationContext)
-            {
-                notificationContext = await TryExtractNotificationContextAsync(
-                    formFrame,
-                    tableName,
-                    targetUrl,
-                    ticketNumber);
             }
 
             // 1) จัดการฟิลด์วันที่เป้าหมาย (เช่น incident_task.due_date หรือ sc_task.u_estimated_delivery)
@@ -279,6 +379,31 @@ public sealed class ServiceNowTicketUpdater
         {
             var screenshotPath = await CaptureErrorScreenshotAsync(page, ticketNumber);
 
+            if (string.IsNullOrWhiteSpace(notificationContext?.AssignedToEmail) &&
+                _settings.EmailNotification.NotifyAssignedToOnError)
+            {
+                var fallbackCtx = await TryResolveLoggedInUserContextAsync(page, targetUrl);
+                if (fallbackCtx is not null)
+                {
+                    notificationContext = notificationContext is null
+                        ? fallbackCtx
+                        : new TicketNotificationContext
+                        {
+                            IsMainTask = notificationContext.IsMainTask,
+                            IncidentNumber = notificationContext.IncidentNumber,
+                            ShortDescription = notificationContext.ShortDescription,
+                            Description = notificationContext.Description,
+                            RaisedByName = notificationContext.RaisedByName,
+                            RaisedByEmail = notificationContext.RaisedByEmail,
+                            RaisedForName = notificationContext.RaisedForName,
+                            RaisedForEmail = notificationContext.RaisedForEmail,
+                            AssignedToName = notificationContext.AssignedToName ?? fallbackCtx.AssignedToName,
+                            AssignedToEmail = fallbackCtx.AssignedToEmail,
+                            TicketUrl = notificationContext.TicketUrl ?? targetUrl
+                        };
+                }
+            }
+
             Console.ForegroundColor = ConsoleColor.Red;
             Console.WriteLine($"[ERROR] อัปเดตเคส {ticketNumber} ไม่สำเร็จ: {ex.Message}");
             if (!string.IsNullOrWhiteSpace(screenshotPath))
@@ -297,6 +422,7 @@ public sealed class ServiceNowTicketUpdater
                 TargetState = item.TargetState,
                 PreviousDueDate = previousDateValue,
                 DueDate = appliedDateValue,
+                NotificationContext = notificationContext,
                 IsSuccess = false,
                 ErrorMessage = ex.Message,
                 ScreenshotPath = screenshotPath
@@ -429,9 +555,8 @@ public sealed class ServiceNowTicketUpdater
 
         await ClickActionButtonAndVerifySuccessAsync(page, formFrame, actionBtnLocator, displayBtnName, ticketNumber);
 
-        // เปิดตรวจสอบหลังบันทึกว่าสถานะเปลี่ยนออกจาก "UAT" จริง
-        var verifyFrame = await NavigateToTicketFormAsync(page, targetUrl);
-        await VerifyTicketRecordLoadedAsync(verifyFrame, ticketNumber, tableName);
+        // เปิดตรวจสอบหลังบันทึกว่าสถานะเปลี่ยนออกจาก "UAT" จริง (ใช้ฟอร์มปัจจุบันก่อนถ้ายังอยู่หน้าเคสเดิม)
+        var verifyFrame = await GetOrNavigateToTicketFormForVerifyAsync(page, targetUrl, ticketNumber, tableName);
         var finalState = await ReadCurrentStateDisplayAsync(verifyFrame, tableName);
 
         if (string.Equals(finalState?.Trim(), uatCfg.UatState.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -652,29 +777,130 @@ public sealed class ServiceNowTicketUpdater
 
     private async Task<IFrameLocator> NavigateToTicketFormAsync(IPage page, string targetUrl)
     {
-        await page.GotoAsync(targetUrl, new PageGotoOptions
-        {
-            WaitUntil = WaitUntilState.DOMContentLoaded,
-            Timeout = _settings.ActionTimeoutMs
-        });
+        var navTimeout = _settings.NavigationTimeoutMs > 0
+            ? _settings.NavigationTimeoutMs
+            : Math.Max(_settings.ActionTimeoutMs, 60_000f);
+        var maxAttempts = Math.Clamp(_settings.NavigationMaxRetries, 1, 5);
 
-        if (await _authService.WaitIfLoginRequiredAsync(page))
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            await page.GotoAsync(targetUrl, new PageGotoOptions
+            try
             {
-                WaitUntil = WaitUntilState.DOMContentLoaded,
-                Timeout = _settings.ActionTimeoutMs
-            });
+                await page.GotoAsync(targetUrl, new PageGotoOptions
+                {
+                    WaitUntil = WaitUntilState.Commit,
+                    Timeout = navTimeout
+                });
+
+                if (await _authService.WaitIfLoginRequiredAsync(page))
+                {
+                    await page.GotoAsync(targetUrl, new PageGotoOptions
+                    {
+                        WaitUntil = WaitUntilState.Commit,
+                        Timeout = navTimeout
+                    });
+                }
+
+                var iframeElement = page.Locator(ServiceNowLocators.MainFormIframeSelector);
+                await iframeElement.WaitForAsync(new LocatorWaitForOptions
+                {
+                    State = WaitForSelectorState.Visible,
+                    Timeout = navTimeout
+                });
+
+                return page.FrameLocator(ServiceNowLocators.MainFormIframeSelector);
+            }
+            catch (Exception ex) when (attempt < maxAttempts && IsTransientNavigationError(ex))
+            {
+                lastError = ex;
+                Console.ForegroundColor = ConsoleColor.DarkYellow;
+                Console.WriteLine(
+                    $"[WARN]   โหลดหน้าเคสไม่ทันเวลา (ครั้งที่ {attempt}/{maxAttempts}): {ex.Message} -> ลองใหม่ใน 2 วินาที...");
+                Console.ResetColor();
+                await Task.Delay(2000);
+            }
         }
 
-        var iframeElement = page.Locator(ServiceNowLocators.MainFormIframeSelector);
-        await iframeElement.WaitForAsync(new LocatorWaitForOptions
-        {
-            State = WaitForSelectorState.Visible,
-            Timeout = _settings.ActionTimeoutMs
-        });
+        throw lastError ?? new TimeoutException($"ไม่สามารถเปิดหน้า {targetUrl} ได้ภายใน {navTimeout}ms");
+    }
 
-        return page.FrameLocator(ServiceNowLocators.MainFormIframeSelector);
+    private static bool IsTransientNavigationError(Exception ex)
+    {
+        if (ex is TimeoutException)
+        {
+            return true;
+        }
+
+        var msg = ex.Message ?? string.Empty;
+        return msg.Contains("Timeout", StringComparison.OrdinalIgnoreCase) ||
+               msg.Contains("ERR_", StringComparison.OrdinalIgnoreCase) ||
+               msg.Contains("Navigation", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<IFrameLocator?> TryGetCurrentTicketFormFrameAsync(
+        IPage page,
+        string ticketNumber,
+        string tableName)
+    {
+        try
+        {
+            var iframeElement = page.Locator(ServiceNowLocators.MainFormIframeSelector);
+            await iframeElement.WaitForAsync(new LocatorWaitForOptions
+            {
+                State = WaitForSelectorState.Visible,
+                Timeout = 3_000
+            });
+
+            var formFrame = page.FrameLocator(ServiceNowLocators.MainFormIframeSelector);
+            var sysIdInput = formFrame.Locator(ServiceNowLocators.RecordSysIdInputSelector);
+            await sysIdInput.WaitForAsync(new LocatorWaitForOptions
+            {
+                State = WaitForSelectorState.Attached,
+                Timeout = 3_000
+            });
+
+            var sysId = await sysIdInput.GetAttributeAsync("value");
+            if (string.IsNullOrWhiteSpace(sysId) || sysId == "-1")
+            {
+                return null;
+            }
+
+            var numberInput = formFrame.Locator(ServiceNowLocators.GetReadonlyNumberSelector(tableName)).First;
+            if (await numberInput.CountAsync() == 0)
+            {
+                return null;
+            }
+
+            var loadedNumber = (await numberInput.InputValueAsync()).Trim();
+            if (!loadedNumber.Equals(ticketNumber, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return formFrame;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<IFrameLocator> GetOrNavigateToTicketFormForVerifyAsync(
+        IPage page,
+        string targetUrl,
+        string ticketNumber,
+        string tableName)
+    {
+        var currentFrame = await TryGetCurrentTicketFormFrameAsync(page, ticketNumber, tableName);
+        if (currentFrame is not null)
+        {
+            return currentFrame;
+        }
+
+        var navigatedFrame = await NavigateToTicketFormAsync(page, targetUrl);
+        await VerifyTicketRecordLoadedAsync(navigatedFrame, ticketNumber, tableName);
+        return navigatedFrame;
     }
 
     private async Task VerifyTicketRecordLoadedAsync(IFrameLocator formFrame, string ticketNumber, string tableName)
@@ -762,7 +988,64 @@ public sealed class ServiceNowTicketUpdater
                         return null;
                     };
 
-                    const readPersonByFieldNames = (fieldNames) => {
+                    const extractPersonFromLabelElement = (targetDoc, labelEl) => {
+                        if (!labelEl) return null;
+                        const actualLabel = labelEl.tagName === 'LABEL'
+                            ? labelEl
+                            : (labelEl.querySelector?.('label') || labelEl.closest?.('label') || labelEl);
+                        const forAttr = actualLabel.getAttribute?.('for') || '';
+                        let displayName = '';
+                        let rawVal = '';
+
+                        if (forAttr) {
+                            const target = targetDoc.getElementById(forAttr);
+                            if (target) {
+                                const v = (target.value ?? target.textContent ?? '').trim();
+                                if (forAttr.startsWith('sys_display.')) {
+                                    displayName = v;
+                                    const hiddenId = forAttr.substring('sys_display.'.length);
+                                    const hiddenEl = targetDoc.getElementById(hiddenId);
+                                    if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
+                                } else if (forAttr.startsWith('sys_readonly.')) {
+                                    displayName = v;
+                                    const hiddenId = forAttr.substring('sys_readonly.'.length);
+                                    const hiddenEl = targetDoc.getElementById(hiddenId);
+                                    if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
+                                } else {
+                                    rawVal = v;
+                                    const dispEl = targetDoc.getElementById(`sys_display.${forAttr}`);
+                                    if (dispEl && dispEl.value) displayName = dispEl.value.trim();
+                                }
+                            }
+                        }
+
+                        if (!displayName && !rawVal) {
+                            const group = actualLabel.closest?.('.form-group, tr');
+                            if (group) {
+                                const dispInput = group.querySelector(""input[id^='sys_display.']"");
+                                if (dispInput && dispInput.value) {
+                                    displayName = dispInput.value.trim();
+                                    const hiddenId = dispInput.id.substring('sys_display.'.length);
+                                    const hiddenEl = targetDoc.getElementById(hiddenId);
+                                    if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
+                                } else {
+                                    const txtInput = group.querySelector(""input[type='text'], input:not([type='hidden'])"");
+                                    if (txtInput && txtInput.value) displayName = txtInput.value.trim();
+                                }
+                            }
+                        }
+
+                        if (displayName || rawVal) {
+                            return {
+                                name: displayName || (isSysId(rawVal) ? null : rawVal),
+                                sysId: isSysId(rawVal) ? rawVal : null,
+                                email: isEmail(rawVal) ? rawVal : (isEmail(displayName) ? displayName : null)
+                            };
+                        }
+                        return null;
+                    };
+
+                    const readPersonByFieldNames = (fieldNames, targetDoc = doc, targetTbl = tbl) => {
                         for (const rawName of fieldNames || []) {
                             const f = (rawName || '').trim();
                             if (!f) continue;
@@ -771,20 +1054,22 @@ public sealed class ServiceNowTicketUpdater
                             let rawVal = '';
 
                             const displayIds = [
-                                `sys_display.${tbl}.${f}`,
+                                `sys_display.${targetTbl}.${f}`,
                                 `sys_display.${f}`,
-                                `sys_readonly.${tbl}.${f}`,
-                                `${tbl}.${f}_label`
+                                `sys_readonly.${targetTbl}.${f}`,
+                                `sys_readonly.${f}`,
+                                `${targetTbl}.${f}_label`,
+                                `${f}_label`
                             ];
                             for (const id of displayIds) {
-                                const el = doc.getElementById(id);
+                                const el = targetDoc.getElementById(id);
                                 if (el) {
                                     const v = (el.value ?? el.textContent ?? '').trim();
                                     if (v) { displayName = v; break; }
                                 }
                             }
 
-                            if (!displayName) {
+                            if (!displayName && targetDoc === doc) {
                                 try {
                                     if (win?.g_form && typeof win.g_form.getDisplayBox === 'function') {
                                         const box = win.g_form.getDisplayBox(f);
@@ -796,19 +1081,20 @@ public sealed class ServiceNowTicketUpdater
                             }
 
                             const valueIds = [
-                                `${tbl}.${f}`,
-                                `sys_original.${tbl}.${f}`,
+                                `${targetTbl}.${f}`,
+                                `sys_original.${targetTbl}.${f}`,
+                                `sys_original.${f}`,
                                 f
                             ];
                             for (const id of valueIds) {
-                                const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                                const el = targetDoc.getElementById(id) || targetDoc.querySelector(`[name='${id}']`);
                                 if (el && typeof el.value === 'string' && el.value.trim()) {
                                     rawVal = el.value.trim();
                                     break;
                                 }
                             }
 
-                            if (!rawVal) {
+                            if (!rawVal && targetDoc === doc) {
                                 try {
                                     if (win?.g_form && typeof win.g_form.getValue === 'function') {
                                         const gVal = String(win.g_form.getValue(f) || '').trim();
@@ -824,12 +1110,20 @@ public sealed class ServiceNowTicketUpdater
                                     email: isEmail(rawVal) ? rawVal : (isEmail(displayName) ? displayName : null)
                                 };
                             }
+
+                            // รองรับการอ่านจาก Label ID โดยตรง เช่น label.sc_req_item.request.requested_for
+                            const labelIds = [`label.${targetTbl}.${f}`, `label.${f}`];
+                            for (const labelId of labelIds) {
+                                const labelEl = targetDoc.getElementById(labelId);
+                                const fromLabel = extractPersonFromLabelElement(targetDoc, labelEl);
+                                if (fromLabel) return fromLabel;
+                            }
                         }
                         return null;
                     };
 
-                    const readPersonByLabel = (labelKeywords) => {
-                        const labels = Array.from(doc.querySelectorAll('label, .label-text'));
+                    const readPersonByLabel = (labelKeywords, targetDoc = doc) => {
+                        const labels = Array.from(targetDoc.querySelectorAll('label, .label-text'));
                         for (const keyword of labelKeywords) {
                             const kw = keyword.toLowerCase();
                             const matched = labels.find(l => {
@@ -838,56 +1132,8 @@ public sealed class ServiceNowTicketUpdater
                             });
                             if (!matched) continue;
 
-                            const labelEl = matched.closest('label') || matched;
-                            const forAttr = labelEl.getAttribute('for') || '';
-                            let displayName = '';
-                            let rawVal = '';
-
-                            if (forAttr) {
-                                const target = doc.getElementById(forAttr);
-                                if (target) {
-                                    const v = (target.value ?? target.textContent ?? '').trim();
-                                    if (forAttr.startsWith('sys_display.')) {
-                                        displayName = v;
-                                        const hiddenId = forAttr.substring('sys_display.'.length);
-                                        const hiddenEl = doc.getElementById(hiddenId);
-                                        if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
-                                    } else if (forAttr.startsWith('sys_readonly.')) {
-                                        displayName = v;
-                                        const hiddenId = forAttr.substring('sys_readonly.'.length);
-                                        const hiddenEl = doc.getElementById(hiddenId);
-                                        if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
-                                    } else {
-                                        rawVal = v;
-                                        const dispEl = doc.getElementById(`sys_display.${forAttr}`);
-                                        if (dispEl && dispEl.value) displayName = dispEl.value.trim();
-                                    }
-                                }
-                            }
-
-                            if (!displayName && !rawVal) {
-                                const group = labelEl.closest('.form-group, tr');
-                                if (group) {
-                                    const dispInput = group.querySelector(""input[id^='sys_display.']"");
-                                    if (dispInput && dispInput.value) {
-                                        displayName = dispInput.value.trim();
-                                        const hiddenId = dispInput.id.substring('sys_display.'.length);
-                                        const hiddenEl = doc.getElementById(hiddenId);
-                                        if (hiddenEl && hiddenEl.value) rawVal = hiddenEl.value.trim();
-                                    } else {
-                                        const txtInput = group.querySelector(""input[type='text'], input:not([type='hidden'])"");
-                                        if (txtInput && txtInput.value) displayName = txtInput.value.trim();
-                                    }
-                                }
-                            }
-
-                            if (displayName || rawVal) {
-                                return {
-                                    name: displayName || (isSysId(rawVal) ? null : rawVal),
-                                    sysId: isSysId(rawVal) ? rawVal : null,
-                                    email: isEmail(rawVal) ? rawVal : (isEmail(displayName) ? displayName : null)
-                                };
-                            }
+                            const fromLabel = extractPersonFromLabelElement(targetDoc, matched);
+                            if (fromLabel) return fromLabel;
                         }
                         return null;
                     };
@@ -1115,6 +1361,148 @@ public sealed class ServiceNowTicketUpdater
                         'parent.description'
                     ]);
 
+                    const resolveRequestedForFromRequestItem = async () => {
+                        let ritmSysId = null;
+                        let ritmNumber = null;
+
+                        for (const id of [`${tbl}.request_item`, `sys_original.${tbl}.request_item`, 'request_item']) {
+                            const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                            const v = (el?.value || '').trim();
+                            if (isSysId(v)) { ritmSysId = v; break; }
+                        }
+                        if (!ritmSysId) {
+                            try {
+                                if (win?.g_form && typeof win.g_form.getValue === 'function') {
+                                    const gv = String(win.g_form.getValue('request_item') || '').trim();
+                                    if (isSysId(gv)) ritmSysId = gv;
+                                }
+                            } catch {}
+                        }
+
+                        for (const id of [`sys_display.${tbl}.request_item`, `sys_readonly.${tbl}.request_item`, 'sys_display.request_item']) {
+                            const el = doc.getElementById(id);
+                            const v = (el?.value ?? el?.textContent ?? '').trim();
+                            if (v) { ritmNumber = v; break; }
+                        }
+                        if (!ritmNumber) {
+                            try {
+                                if (win?.g_form && typeof win.g_form.getDisplayBox === 'function') {
+                                    const box = win.g_form.getDisplayBox('request_item');
+                                    const v = (box?.value || '').trim();
+                                    if (v) ritmNumber = v;
+                                }
+                            } catch {}
+                        }
+
+                        if (!ritmSysId && !ritmNumber) return null;
+
+                        const token = win?.g_ck || win?.parent?.g_ck || '';
+                        const headers = { 'Accept': 'application/json' };
+                        if (token) headers['X-UserToken'] = token;
+
+                        const toPersonFromApiField = (fieldObj) => {
+                            if (!fieldObj) return null;
+                            if (typeof fieldObj === 'string') {
+                                const s = fieldObj.trim();
+                                if (!s) return null;
+                                return {
+                                    name: isSysId(s) ? null : s,
+                                    sysId: isSysId(s) ? s : null,
+                                    email: isEmail(s) ? s : null
+                                };
+                            }
+                            const val = String(fieldObj.value || '').trim();
+                            const disp = String(fieldObj.display_value || '').trim();
+                            if (!val && !disp) return null;
+                            return {
+                                name: disp || (isSysId(val) ? null : val),
+                                sysId: isSysId(val) ? val : null,
+                                email: isEmail(val) ? val : (isEmail(disp) ? disp : null)
+                            };
+                        };
+
+                        // 1) ServiceNow Table API (sc_req_item -> request.requested_for / requested_for / sc_request)
+                        try {
+                            const ritmUrl = ritmSysId
+                                ? `/api/now/table/sc_req_item/${encodeURIComponent(ritmSysId)}?sysparm_fields=number,request,request.requested_for,requested_for,u_raised_for&sysparm_display_value=all`
+                                : `/api/now/table/sc_req_item?sysparm_query=${encodeURIComponent(`number=${ritmNumber}`)}&sysparm_fields=sys_id,number,request,request.requested_for,requested_for,u_raised_for&sysparm_display_value=all&sysparm_limit=1`;
+                            const res = await win.fetch(ritmUrl, { headers, credentials: 'same-origin' });
+                            if (res.ok) {
+                                const data = await res.json();
+                                const rec = Array.isArray(data?.result) ? data.result[0] : data?.result;
+                                if (rec) {
+                                    const direct = toPersonFromApiField(rec['request.requested_for'])
+                                        || toPersonFromApiField(rec.requested_for)
+                                        || toPersonFromApiField(rec.u_raised_for);
+                                    if (direct) return direct;
+
+                                    const reqSysId = String(rec.request?.value || rec.request || '').trim();
+                                    if (isSysId(reqSysId)) {
+                                        const reqRes = await win.fetch(
+                                            `/api/now/table/sc_request/${encodeURIComponent(reqSysId)}?sysparm_fields=requested_for&sysparm_display_value=all`,
+                                            { headers, credentials: 'same-origin' });
+                                        if (reqRes.ok) {
+                                            const reqData = await reqRes.json();
+                                            const reqPerson = toPersonFromApiField(reqData?.result?.requested_for);
+                                            if (reqPerson) return reqPerson;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch {}
+
+                        // 2) Fallback: JSONv2 (sc_req_item -> sc_request.requested_for)
+                        try {
+                            const q = ritmSysId ? `sys_id=${ritmSysId}` : `number=${ritmNumber}`;
+                            const res2 = await win.fetch(
+                                `/sc_req_item.do?JSONv2&sysparm_query=${encodeURIComponent(q)}`,
+                                { headers, credentials: 'same-origin' });
+                            if (res2.ok) {
+                                const data2 = await res2.json();
+                                const rec2 = data2?.records?.[0];
+                                if (rec2) {
+                                    const direct2 = toPersonFromApiField(rec2.requested_for)
+                                        || toPersonFromApiField(rec2.u_raised_for);
+                                    if (direct2) return direct2;
+
+                                    const reqSysId = String(rec2.request || '').trim();
+                                    if (isSysId(reqSysId)) {
+                                        const reqRes2 = await win.fetch(
+                                            `/sc_request.do?JSONv2&sysparm_query=${encodeURIComponent(`sys_id=${reqSysId}`)}`,
+                                            { headers, credentials: 'same-origin' });
+                                        if (reqRes2.ok) {
+                                            const reqData2 = await reqRes2.json();
+                                            const reqPerson2 = toPersonFromApiField(reqData2?.records?.[0]?.requested_for);
+                                            if (reqPerson2) return reqPerson2;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch {}
+
+                        // 3) Fallback: โหลด HTML ของหน้า sc_req_item แล้วอ่านจาก label.sc_req_item.request.requested_for โดยตรง
+                        try {
+                            const formUrl = ritmSysId
+                                ? `/sc_req_item.do?sys_id=${encodeURIComponent(ritmSysId)}`
+                                : `/sc_req_item.do?sysparm_query=${encodeURIComponent(`number=${ritmNumber}`)}`;
+                            const htmlRes = await win.fetch(formUrl, { credentials: 'same-origin' });
+                            if (htmlRes.ok) {
+                                const htmlText = await htmlRes.text();
+                                const parsedDoc = new DOMParser().parseFromString(htmlText, 'text/html');
+                                const fromRitmForm =
+                                    extractPersonFromLabelElement(parsedDoc, parsedDoc.getElementById('label.sc_req_item.request.requested_for'))
+                                    || readPersonByFieldNames(
+                                        ['request.requested_for', 'sc_req_item.request.requested_for', 'requested_for', 'u_raised_for'],
+                                        parsedDoc,
+                                        'sc_req_item')
+                                    || readPersonByLabel(['requested for', 'raised for'], parsedDoc);
+                                if (fromRitmForm) return fromRitmForm;
+                            }
+                        } catch {}
+
+                        return null;
+                    };
+
                     // ให้ความสำคัญกับ Label 'Raised By' / 'Raised For' บนหน้าฟอร์มก่อน เพื่อไม่ให้ไปดึง opened_by ของ Task มาผิด
                     let raisedBy = readPersonByLabel(['raised by'])
                         || readPersonByFieldNames(cfg.raisedByFields)
@@ -1122,6 +1510,9 @@ public sealed class ServiceNowTicketUpdater
                     let raisedFor = readPersonByLabel(['raised for'])
                         || readPersonByFieldNames(cfg.raisedForFields)
                         || readPersonByLabel(['requested for', 'caller']);
+                    if (!raisedFor && tbl === 'sc_task') {
+                        raisedFor = await resolveRequestedForFromRequestItem();
+                    }
                     let assignedTo = readPersonByFieldNames(['assigned_to'])
                         || readPersonByLabel(['assigned to']);
 
@@ -1192,6 +1583,156 @@ public sealed class ServiceNowTicketUpdater
             Console.ForegroundColor = ConsoleColor.Yellow;
             Console.WriteLine($"[WARN]   ไม่สามารถดึงข้อมูล Raised By / Raised For ของเคส {ticketNumber}: {ex.Message}");
             Console.ResetColor();
+            return null;
+        }
+    }
+
+    private static async Task<TicketNotificationContext?> TryExtractAssignedToContextAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string? ticketUrl)
+    {
+        try
+        {
+            var json = await formFrame.Locator("body").EvaluateAsync<string>(
+                @"async (bodyEl, tbl) => {
+                    const doc = bodyEl.ownerDocument;
+                    const win = doc.defaultView;
+                    const isEmail = (v) => typeof v === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim());
+                    const isSysId = (v) => typeof v === 'string' && /^[0-9a-f]{32}$/i.test(v.trim());
+
+                    let displayName = '';
+                    let rawVal = '';
+
+                    for (const id of [`sys_display.${tbl}.assigned_to`, 'sys_display.assigned_to', `sys_readonly.${tbl}.assigned_to`]) {
+                        const el = doc.getElementById(id);
+                        const v = (el?.value ?? el?.textContent ?? '').trim();
+                        if (v) { displayName = v; break; }
+                    }
+
+                    for (const id of [`${tbl}.assigned_to`, `sys_original.${tbl}.assigned_to`, 'assigned_to']) {
+                        const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                        const v = (el?.value ?? '').trim();
+                        if (v) { rawVal = v; break; }
+                    }
+
+                    if (!rawVal && win?.g_form && typeof win.g_form.getValue === 'function') {
+                        try { rawVal = String(win.g_form.getValue('assigned_to') || '').trim(); } catch {}
+                    }
+
+                    let email = isEmail(rawVal) ? rawVal : (isEmail(displayName) ? displayName : null);
+                    const sysId = isSysId(rawVal) ? rawVal : null;
+                    let name = displayName || (isSysId(rawVal) ? null : rawVal) || null;
+
+                    if (!email && (sysId || name)) {
+                        const token = win?.g_ck || win?.parent?.g_ck || '';
+                        const headers = { 'Accept': 'application/json' };
+                        if (token) headers['X-UserToken'] = token;
+
+                        try {
+                            if (sysId) {
+                                const res = await win.fetch(
+                                    `/api/now/table/sys_user/${encodeURIComponent(sysId)}?sysparm_fields=name,email`,
+                                    { headers, credentials: 'same-origin' });
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    const rec = data?.result;
+                                    if (rec) {
+                                        if (!name && rec.name) name = String(rec.name).trim();
+                                        if (rec.email && isEmail(String(rec.email))) email = String(rec.email).trim();
+                                    }
+                                }
+                            } else if (name) {
+                                const q = encodeURIComponent(`name=${name}`);
+                                const res = await win.fetch(
+                                    `/api/now/table/sys_user?sysparm_query=${q}&sysparm_fields=name,email&sysparm_limit=1`,
+                                    { headers, credentials: 'same-origin' });
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    const rec = data?.result?.[0];
+                                    if (rec?.email && isEmail(String(rec.email))) email = String(rec.email).trim();
+                                }
+                            }
+                        } catch {}
+                    }
+
+                    return JSON.stringify({
+                        AssignedToName: name,
+                        AssignedToEmail: email
+                    });
+                }",
+                tableName);
+
+            var parsed = JsonSerializer.Deserialize<TicketNotificationContext>(json);
+            if (parsed is null || (string.IsNullOrWhiteSpace(parsed.AssignedToName) && string.IsNullOrWhiteSpace(parsed.AssignedToEmail)))
+            {
+                return null;
+            }
+
+            return new TicketNotificationContext
+            {
+                AssignedToName = parsed.AssignedToName,
+                AssignedToEmail = parsed.AssignedToEmail,
+                TicketUrl = ticketUrl
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<TicketNotificationContext?> TryResolveLoggedInUserContextAsync(
+        IPage page,
+        string? ticketUrl)
+    {
+        try
+        {
+            var json = await page.EvaluateAsync<string>(
+                @"async () => {
+                    const isEmail = (v) => typeof v === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim());
+                    const headers = { 'Accept': 'application/json' };
+                    if (window.g_ck) headers['X-UserToken'] = window.g_ck;
+
+                    try {
+                        const res = await fetch(
+                            '/api/now/table/sys_user?sysparm_query=sys_id=javascript:gs.getUserID()&sysparm_fields=name,email&sysparm_limit=1',
+                            { headers, credentials: 'same-origin' });
+                        if (res.ok) {
+                            const data = await res.json();
+                            const rec = data?.result?.[0];
+                            if (rec && rec.email && isEmail(String(rec.email))) {
+                                return JSON.stringify({
+                                    AssignedToName: rec.name ? String(rec.name).trim() : null,
+                                    AssignedToEmail: String(rec.email).trim()
+                                });
+                            }
+                        }
+                    } catch {}
+
+                    return '';
+                }");
+
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            var parsed = JsonSerializer.Deserialize<TicketNotificationContext>(json);
+            if (parsed is null || string.IsNullOrWhiteSpace(parsed.AssignedToEmail))
+            {
+                return null;
+            }
+
+            return new TicketNotificationContext
+            {
+                AssignedToName = parsed.AssignedToName,
+                AssignedToEmail = parsed.AssignedToEmail,
+                TicketUrl = ticketUrl
+            };
+        }
+        catch
+        {
             return null;
         }
     }
@@ -1328,7 +1869,11 @@ public sealed class ServiceNowTicketUpdater
         }
 
         var referenceNow = inspection.IsDateOnlyField ? now.Date : now;
-        var newDateTime = ServiceNowDateHelper.CalculateExtendedDueDate(currentDateValue, extendByDays, referenceNow);
+        var newDateTime = ServiceNowDateHelper.CalculateExtendedDueDate(
+            currentDateValue,
+            extendByDays,
+            referenceNow,
+            _settings.AdditionalThaiHolidays);
         var formattedNewDate = ServiceNowDateHelper.FormatForServiceNow(newDateTime, matchedDotNetFormat);
 
         await ApplyAndValidateDateFieldValueAsync(
@@ -1692,8 +2237,7 @@ public sealed class ServiceNowTicketUpdater
         string? expectedState,
         string? expectedDateValue)
     {
-        var formFrame = await NavigateToTicketFormAsync(page, targetUrl);
-        await VerifyTicketRecordLoadedAsync(formFrame, ticketNumber, tableName);
+        var formFrame = await GetOrNavigateToTicketFormForVerifyAsync(page, targetUrl, ticketNumber, tableName);
 
         if (!string.IsNullOrWhiteSpace(expectedState))
         {
@@ -1735,7 +2279,7 @@ public sealed class ServiceNowTicketUpdater
                 var updateBtn = formFrame.Locator(ServiceNowLocators.UpdateButtonSelector).First;
                 await ClickActionButtonAndVerifySuccessAsync(page, formFrame, updateBtn, "Update", ticketNumber);
 
-                formFrame = await NavigateToTicketFormAsync(page, targetUrl);
+                formFrame = await GetOrNavigateToTicketFormForVerifyAsync(page, targetUrl, ticketNumber, tableName);
                 dateInput = formFrame.Locator(ServiceNowLocators.GetDateFieldInputSelector(tableName, dateFieldName)).First;
                 await dateInput.WaitForAsync(new LocatorWaitForOptions
                 {

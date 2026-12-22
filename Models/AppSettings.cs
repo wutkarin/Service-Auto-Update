@@ -62,11 +62,26 @@ public sealed class AppSettings
 
     public float ActionTimeoutMs { get; set; } = 30_000;
 
+    /// <summary>
+    /// ระยะเวลา Timeout สำหรับการโหลดหน้าเว็บ ServiceNow (page.GotoAsync / iframe#gsft_main) หน่วยมิลลิวินาที
+    /// </summary>
+    public float NavigationTimeoutMs { get; set; } = 60_000;
+
+    /// <summary>
+    /// จำนวนครั้งสูงสุดในการลองโหลดหน้าใหม่เมื่อเกิด Navigation Timeout
+    /// </summary>
+    public int NavigationMaxRetries { get; set; } = 3;
+
     public float SilentSsoTimeoutMs { get; set; } = 20_000;
 
     public float ManualLoginTimeoutMs { get; set; } = 300_000;
 
     public string DefaultInputFile { get; set; } = "./tickets.json";
+
+    /// <summary>
+    /// วันหยุดพิเศษเพิ่มเติมของไทยหรือบริษัท (รูปแบบ "yyyy-MM-dd" เช่น "2026-12-30") นอกเหนือจากวันหยุดนักขัตฤกษ์ไทยในระบบ
+    /// </summary>
+    public List<string> AdditionalThaiHolidays { get; set; } = [];
 
     public List<string> LoginRedirectKeywords { get; set; } =
     [
@@ -205,6 +220,8 @@ public sealed class Job1AcknowledgmentEmailSettings
         "u_raised_for",
         "incident.u_raised_for",
         "incident.caller_id",
+        "sc_req_item.request.requested_for",
+        "request_item.request.requested_for",
         "request_item.u_raised_for",
         "request_item.requested_for",
         "request.requested_for",
@@ -364,7 +381,27 @@ public sealed class EmailNotificationSettings
     public bool AttachSummaryJson { get; set; } = false;
 
     /// <summary>
+    /// ส่งอีเมลแจ้งเตือนไปยัง Assigned To อัตโนมัติเมื่อการอัปเดตเคสเกิด Error (ใช้ LogicAppUrl แม้ EmailNotification.Enabled จะเป็น false)
+    /// </summary>
+    public bool NotifyAssignedToOnError { get; set; } = true;
+
+    /// <summary>
+    /// แนบภาพหน้าจอ (error_*.png) ไปกับอีเมลแจ้งเตือน Error ด้วยหรือไม่
+    /// </summary>
+    public bool AttachErrorScreenshot { get; set; } = true;
+
+    /// <summary>
     /// ระยะเวลา Timeout สำหรับยิง HTTP ไปยัง Logic App (วินาที)
     /// </summary>
     public int TimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// จำนวนครั้งสูงสุดในการลองส่งอีเมลผ่าน Azure Logic App เมื่อเกิด Error ชั่วคราว (เช่น SSL/Socket/Network/Timeout/HTTP 5xx)
+    /// </summary>
+    public int MaxRetries { get; set; } = 3;
+
+    /// <summary>
+    /// ระยะเวลาหน่วงเริ่มต้นก่อนลองส่งอีเมลใหม่ (มิลลิวินาที) และเพิ่มขึ้นตามจำนวนครั้งที่ลอง
+    /// </summary>
+    public int RetryDelayMs { get; set; } = 2000;
 }
