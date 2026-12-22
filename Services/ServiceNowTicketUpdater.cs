@@ -2359,9 +2359,49 @@ public sealed class ServiceNowTicketUpdater
         var anyJournalLocator = formFrame.Locator(anyJournalSelector).First;
         await anyJournalLocator.WaitForAsync(new LocatorWaitForOptions
         {
-            State = WaitForSelectorState.Visible,
+            State = WaitForSelectorState.Attached,
             Timeout = _settings.ActionTimeoutMs
         });
+
+        // หาก Work notes อยู่ในแท็บที่ถูกซ่อน (เช่น หลังสลับแท็บไปกรอก due_date) ให้สลับกลับมาเปิดแท็บนั้นก่อน
+        var activatedTab = await anyJournalLocator.EvaluateAsync<string?>(
+            @"(el) => {
+                const doc = el.ownerDocument;
+                const win = doc.defaultView;
+                let activatedTabName = null;
+
+                const tabSection = el.closest('span.tabs2_section, div.tabs2_section');
+                if (tabSection && el.offsetParent === null) {
+                    const allSections = Array.from(doc.querySelectorAll('span.tabs2_section, div.tabs2_section'));
+                    const idx = allSections.indexOf(tabSection);
+                    if (idx >= 0) {
+                        if (win?.g_tabs2Sections && typeof win.g_tabs2Sections.setActive === 'function') {
+                            win.g_tabs2Sections.setActive(idx);
+                        } else {
+                            const tabHeaders = Array.from(doc.querySelectorAll('#tabs2_section .tab_header, #tabs2_section .tabs2_tab, #tabs2_section [role=""tab""]'));
+                            if (tabHeaders[idx]) {
+                                tabHeaders[idx].click();
+                            }
+                        }
+                        const captions = Array.from(doc.querySelectorAll('#tabs2_section .tab_caption_text'));
+                        activatedTabName = captions[idx]?.textContent?.trim() || `Tab#${idx + 1}`;
+                    }
+                }
+
+                const collapsedContent = el.closest('.section-content');
+                if (collapsedContent && win.getComputedStyle(collapsedContent).display === 'none') {
+                    const toggleBtn = collapsedContent.parentElement?.querySelector('.section_toggle, .section-toggle, button[aria-expanded=""false""]');
+                    if (toggleBtn) toggleBtn.click();
+                }
+
+                return activatedTabName;
+            }");
+
+        if (!string.IsNullOrWhiteSpace(activatedTab))
+        {
+            Console.WriteLine($"[STEP]   สลับเปิดแท็บ '{activatedTab}' เพื่อเข้าถึงช่อง Work notes");
+            await Task.Delay(300);
+        }
 
         var splitWorkNotes = formFrame.Locator(splitSelector).First;
         if (await splitWorkNotes.IsVisibleAsync())
@@ -2374,22 +2414,45 @@ public sealed class ServiceNowTicketUpdater
             return;
         }
 
-        var workNotesCheckbox = formFrame.Locator(ServiceNowLocators.CombinedWorkNotesCheckboxSelector).First;
-        if (await workNotesCheckbox.CountAsync() > 0 && !await workNotesCheckbox.IsCheckedAsync())
+        var combinedTextarea = formFrame.Locator(ServiceNowLocators.CombinedJournalTextareaSelector).First;
+        if (await combinedTextarea.IsVisibleAsync())
         {
-            await workNotesCheckbox.CheckAsync(new LocatorCheckOptions
+            var workNotesCheckbox = formFrame.Locator(ServiceNowLocators.CombinedWorkNotesCheckboxSelector).First;
+            if (await workNotesCheckbox.CountAsync() > 0 && !await workNotesCheckbox.IsCheckedAsync())
             {
-                Force = true,
+                await workNotesCheckbox.CheckAsync(new LocatorCheckOptions
+                {
+                    Force = true,
+                    Timeout = _settings.ActionTimeoutMs
+                });
+            }
+
+            Console.WriteLine("[STEP]   กรอกข้อความลงช่อง Work notes (โหมด Combined Activity Stream)");
+            await combinedTextarea.FillAsync(workNotes, new LocatorFillOptions
+            {
                 Timeout = _settings.ActionTimeoutMs
             });
+            return;
         }
 
-        var combinedTextarea = formFrame.Locator(ServiceNowLocators.CombinedJournalTextareaSelector).First;
-        Console.WriteLine("[STEP]   กรอกข้อความลงช่อง Work notes (โหมด Combined Activity Stream)");
-        await combinedTextarea.FillAsync(workNotes, new LocatorFillOptions
-        {
-            Timeout = _settings.ActionTimeoutMs
-        });
+        // Fallback: หากช่อง Work notes ยังถูกซ่อนบน UI ให้ตั้งค่าผ่าน g_form.setValue('work_notes', ...)
+        var setViaGForm = await anyJournalLocator.EvaluateAsync<bool>(
+            @"(el, text) => {
+                const win = el.ownerDocument.defaultView;
+                if (win?.g_form && typeof win.g_form.setValue === 'function') {
+                    win.g_form.setValue('work_notes', text);
+                    return true;
+                }
+                el.value = text;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return false;
+            }",
+            workNotes);
+
+        Console.WriteLine(setViaGForm
+            ? "[STEP]   ช่อง Work notes ถูกซ่อนบน UI -> อัปเดตผ่าน g_form.setValue('work_notes', ...)"
+            : "[STEP]   กรอกข้อความลงช่อง Work notes ผ่าน DOM Event");
     }
 
     private async Task ClickActionButtonAndVerifySuccessAsync(
