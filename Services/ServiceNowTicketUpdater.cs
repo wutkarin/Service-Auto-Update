@@ -18,6 +18,8 @@ public sealed class ServiceNowTicketUpdater
     private readonly AppSettings _settings;
     private readonly ServiceNowAuthService _authService;
     private readonly CursorEmailDrafterService? _cursorDrafter;
+    private bool _timesheetLoaded;
+    private TimesheetSnapshot? _cachedTimesheet;
 
     private sealed record DateFieldInspection(
         bool IsVisible,
@@ -54,6 +56,14 @@ public sealed class ServiceNowTicketUpdater
         string? ButtonLabel,
         string? ButtonId,
         List<string> VisibleButtons);
+
+    private sealed record FridayWorkNotesInspection(
+        bool HasWorkNotesToday,
+        string? LatestWorkNoteTimestamp,
+        string? CurrentDueDate,
+        string? StateReason,
+        string? ShortDescription,
+        string? Description);
 
     public ServiceNowTicketUpdater(
         AppSettings settings,
@@ -171,6 +181,7 @@ public sealed class ServiceNowTicketUpdater
         try
         {
             if (!item.ProcessCloseNotesDirective &&
+                !item.ProcessFridayWorkNotesUpdate &&
                 string.IsNullOrWhiteSpace(item.TargetState) &&
                 string.IsNullOrWhiteSpace(item.DueDate) &&
                 item.TargetDueDateTime is null &&
@@ -222,6 +233,28 @@ public sealed class ServiceNowTicketUpdater
                 };
             }
 
+            if (item.ExpectedCurrentStates is { Count: > 0 } &&
+                (string.IsNullOrWhiteSpace(previousState) ||
+                 !item.ExpectedCurrentStates.Any(s => string.Equals(previousState.Trim(), s.Trim(), StringComparison.OrdinalIgnoreCase))))
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine(
+                    $"[SKIP]   ข้ามเคส {ticketNumber}: สถานะปัจจุบันคือ '{previousState ?? "(ไม่ทราบ)"}' (ไม่อยู่ใน [{string.Join(", ", item.ExpectedCurrentStates)}])");
+                Console.ResetColor();
+
+                return new TicketUpdateResult
+                {
+                    JobName = item.JobName,
+                    TicketNumber = ticketNumber,
+                    TableName = tableName,
+                    DateFieldName = dateFieldName,
+                    PreviousState = previousState,
+                    TargetState = previousState,
+                    IsSuccess = true,
+                    IsSkipped = true
+                };
+            }
+
             // ดึงข้อมูลรายละเอียดเคส (สำหรับ Draft Email หรือแจ้งเตือน Error หา Assigned To)
             if (item.ExtractNotificationContext)
             {
@@ -250,6 +283,20 @@ public sealed class ServiceNowTicketUpdater
                     tableName,
                     ticketNumber,
                     previousState);
+            }
+
+            // กรณีโหมด Job 4 (วันศุกร์): อัปเดต Work notes ประจำสัปดาห์ด้วย Cursor CLI (ข้ามหากมี Work notes วันนี้แล้ว)
+            if (item.ProcessFridayWorkNotesUpdate)
+            {
+                return await ExecuteFridayWorkNotesUpdateAsync(
+                    page,
+                    formFrame,
+                    item,
+                    tableName,
+                    dateFieldName,
+                    ticketNumber,
+                    previousState,
+                    notificationContext);
             }
 
             // 1) จัดการฟิลด์วันที่เป้าหมาย (เช่น incident_task.due_date หรือ sc_task.u_estimated_delivery)
@@ -645,6 +692,428 @@ public sealed class ServiceNowTicketUpdater
             WorkNotesAdded = resolvedUatWorkNotes,
             IsSuccess = true
         };
+    }
+
+    /// <summary>
+    /// Job 4 (วันศุกร์): ตรวจสอบว่ามี Work notes ที่บันทึกในวันนี้แล้วหรือยัง
+    /// หากยังไม่มี ให้ Cursor CLI ช่วยคิด Work notes ประจำสัปดาห์ (ระบุกำหนดแล้วเสร็จตาม due_date/u_estimated_delivery + เหตุผลตาม State/State reason + ขอความเห็นใจ) แล้วบันทึก
+    /// </summary>
+    private async Task<TicketUpdateResult> ExecuteFridayWorkNotesUpdateAsync(
+        IPage page,
+        IFrameLocator formFrame,
+        TicketUpdateItem item,
+        string tableName,
+        string dateFieldName,
+        string ticketNumber,
+        string? previousState,
+        TicketNotificationContext? notificationContext)
+    {
+        var fridayCfg = _settings.AutoFridayWorkNotes;
+        var today = DateTime.Today;
+        var todayIso = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        var inspection = await InspectFridayWorkNotesContextAsync(
+            formFrame,
+            tableName,
+            dateFieldName,
+            fridayCfg.StateReasonFieldNames,
+            today);
+
+        if (fridayCfg.SkipIfWorkNotesAddedToday && inspection.HasWorkNotesToday)
+        {
+            var tsInfo = string.IsNullOrWhiteSpace(inspection.LatestWorkNoteTimestamp)
+                ? todayIso
+                : inspection.LatestWorkNoteTimestamp;
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine(
+                $"[SKIP]   ข้ามเคส {ticketNumber}: มีการบันทึก Work notes ในวันศุกร์นี้ ({tsInfo}) แล้ว ไม่ดำเนินการซ้ำ");
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = item.JobName,
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                DateFieldName = dateFieldName,
+                PreviousState = previousState,
+                TargetState = previousState,
+                PreviousDueDate = inspection.CurrentDueDate,
+                DueDate = inspection.CurrentDueDate,
+                NotificationContext = notificationContext,
+                IsSuccess = true,
+                IsSkipped = true
+            };
+        }
+
+        var dueInfo = string.IsNullOrWhiteSpace(inspection.CurrentDueDate) ? "(ว่าง)" : inspection.CurrentDueDate;
+        var cleanStateReason = !string.IsNullOrWhiteSpace(inspection.StateReason) &&
+                               !string.Equals(inspection.StateReason.Trim(), ticketNumber, StringComparison.OrdinalIgnoreCase)
+            ? inspection.StateReason.Trim()
+            : null;
+        var reasonInfo = string.IsNullOrWhiteSpace(cleanStateReason) ? "(ไม่มี)" : cleanStateReason;
+        Console.WriteLine(
+            $"[INFO]   เคส {ticketNumber} | State: {previousState ?? "-"} | State reason: {reasonInfo} | {dateFieldName}: {dueInfo}");
+
+        var timesheet = GetOrLoadLatestTimesheet();
+
+        var draftRequest = new WorkNotesDraftRequest
+        {
+            TicketNumber = ticketNumber,
+            TableName = tableName,
+            JobName = item.JobName,
+            ShortDescription = inspection.ShortDescription ?? item.ShortDescription,
+            Description = inspection.Description,
+            PreviousState = previousState,
+            TargetState = previousState,
+            DateFieldName = dateFieldName,
+            CurrentDueDate = inspection.CurrentDueDate,
+            NewDueDate = inspection.CurrentDueDate,
+            StateReason = cleanStateReason,
+            AdditionalContextNote = fridayCfg.AdditionalContextNote,
+            TimesheetFileName = timesheet?.FileName,
+            TimesheetSummary = timesheet?.SummaryText,
+            AppliedAction = "Update",
+            IsFridayWeeklyUpdate = true
+        };
+
+        string workNotes;
+        if (_cursorDrafter is not null)
+        {
+            workNotes = await _cursorDrafter.DraftWorkNotesAsync(draftRequest);
+        }
+        else
+        {
+            var dueSuffix = string.IsNullOrWhiteSpace(inspection.CurrentDueDate)
+                ? "โดยผมจะรีบดำเนินการและแจ้งกำหนดแล้วเสร็จให้ทราบอีกทีครับ"
+                : $"เบื้องต้นผมประเมินว่าจะแล้วเสร็จภายในวันที่ {inspection.CurrentDueDate} ครับ";
+            workNotes = $"อัปเดตความคืบหน้าประจำสัปดาห์ครับ ตอนนี้ผมกำลังเร่งดำเนินการให้อยู่อย่างต่อเนื่องครับ {dueSuffix} หากมีความคืบหน้าเพิ่มเติมจะรีบมาอัปเดตให้ทราบนะครับ ขออภัยในความไม่สะดวกด้วยครับ";
+        }
+
+        if (item.DryRun)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[DRY-RUN] ตัวอย่าง Work notes สำหรับเคส {ticketNumber} (ไม่ได้บันทึกลง ServiceNow):");
+            Console.WriteLine($"          {workNotes}");
+            Console.ResetColor();
+
+            return new TicketUpdateResult
+            {
+                JobName = $"{item.JobName} [DRY-RUN]",
+                TicketNumber = ticketNumber,
+                TableName = tableName,
+                DateFieldName = dateFieldName,
+                PreviousState = previousState,
+                TargetState = previousState,
+                AppliedAction = "DryRun",
+                PreviousDueDate = inspection.CurrentDueDate,
+                DueDate = inspection.CurrentDueDate,
+                WorkNotesAdded = workNotes,
+                NotificationContext = notificationContext,
+                IsSuccess = true
+            };
+        }
+
+        await FillWorkNotesAsync(formFrame, tableName, workNotes);
+
+        var updateBtn = formFrame.Locator(ServiceNowLocators.UpdateButtonSelector).First;
+        await ClickActionButtonAndVerifySuccessAsync(page, formFrame, updateBtn, "Update", ticketNumber);
+
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine(
+            $"[SUCCESS] อัปเดต Work notes ประจำวันศุกร์เคส {ticketNumber} (State='{previousState ?? "-"}', {dateFieldName}='{dueInfo}') สำเร็จ!");
+        Console.ResetColor();
+
+        return new TicketUpdateResult
+        {
+            JobName = item.JobName,
+            TicketNumber = ticketNumber,
+            TableName = tableName,
+            DateFieldName = dateFieldName,
+            PreviousState = previousState,
+            TargetState = previousState,
+            AppliedAction = "Update",
+            PreviousDueDate = inspection.CurrentDueDate,
+            DueDate = inspection.CurrentDueDate,
+            WorkNotesAdded = workNotes,
+            NotificationContext = notificationContext,
+            IsSuccess = true
+        };
+    }
+
+    private TimesheetSnapshot? GetOrLoadLatestTimesheet()
+    {
+        if (_timesheetLoaded)
+        {
+            return _cachedTimesheet;
+        }
+
+        _timesheetLoaded = true;
+        var folder = _settings.AutoFridayWorkNotes.TimesheetFolderPath;
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            return null;
+        }
+
+        _cachedTimesheet = TimesheetReader.TryLoadLatestPeriodTimesheet(folder);
+        if (_cachedTimesheet is not null)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine(
+                $"[TIMESHEET] โหลด Timesheet รอบล่าสุด: {_cachedTimesheet.FileName} ({_cachedTimesheet.EntryCount} รายการ)");
+            Console.ResetColor();
+        }
+
+        return _cachedTimesheet;
+    }
+
+    private static async Task<FridayWorkNotesInspection> InspectFridayWorkNotesContextAsync(
+        IFrameLocator formFrame,
+        string tableName,
+        string dateFieldName,
+        IReadOnlyList<string> stateReasonFieldNames,
+        DateTime targetLocalDate)
+    {
+        var args = new
+        {
+            tableName,
+            dateFieldName,
+            stateReasonFields = stateReasonFieldNames,
+            targetYear = targetLocalDate.Year,
+            targetMonth = targetLocalDate.Month,
+            targetDay = targetLocalDate.Day
+        };
+
+        var json = await formFrame.Locator("body").EvaluateAsync<string>(
+            @"async (bodyEl, cfg) => {
+                const doc = bodyEl.ownerDocument;
+                const win = doc.defaultView;
+                const tbl = cfg.tableName;
+
+                const pad2 = (n) => String(n).padStart(2, '0');
+                const y = String(cfg.targetYear);
+                const m = pad2(cfg.targetMonth);
+                const d = pad2(cfg.targetDay);
+                const isoToday = `${y}-${m}-${d}`;
+                const dmyDash = `${d}-${m}-${y}`;
+                const dmySlash = `${d}/${m}/${y}`;
+                const mdySlash = `${m}/${d}/${y}`;
+
+                const matchesTargetDateString = (raw) => {
+                    if (!raw) return false;
+                    const s = String(raw).trim();
+                    if (!s) return false;
+                    if (s.includes(isoToday) || s.includes(dmyDash) || s.includes(dmySlash) || s.includes(mdySlash)) {
+                        return true;
+                    }
+                    // รองรับรูปแบบ UTC จาก ServiceNow เช่น '2026-12-25 07:30:00'
+                    const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+                    if (isoMatch) {
+                        const dt = new Date(`${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}T${isoMatch[4]}:${isoMatch[5]}:${isoMatch[6]}Z`);
+                        if (!Number.isNaN(dt.getTime())) {
+                            return dt.getFullYear() === cfg.targetYear &&
+                                   (dt.getMonth() + 1) === cfg.targetMonth &&
+                                   dt.getDate() === cfg.targetDay;
+                        }
+                    }
+                    return false;
+                };
+
+                const readSelectOrText = (el) => {
+                    if (!el) return '';
+                    if (el.tagName === 'SELECT') {
+                        const opt = el.options[el.selectedIndex];
+                        const txt = (opt?.text || '').trim();
+                        if (!txt || txt === '-- None --' || txt === '- None -') return '';
+                        return txt;
+                    }
+                    const v = (el.value ?? el.textContent ?? '').trim();
+                    if (!v || v === '-- None --' || v === '- None -') return '';
+                    return v;
+                };
+
+                // 1) อ่าน sys_id ของเรคคอร์ดปัจจุบัน
+                let sysId = (doc.getElementById('sys_uniqueValue')?.value || '').trim();
+                if (!sysId && win?.g_form && typeof win.g_form.getUniqueValue === 'function') {
+                    try { sysId = String(win.g_form.getUniqueValue() || '').trim(); } catch {}
+                }
+
+                // 2) ตรวจสอบว่ามี Work notes ในวันนี้แล้วหรือยัง (ผ่าน Table API -> JSONv2 -> Activity Stream DOM)
+                let hasWorkNotesToday = false;
+                let latestWorkNoteTimestamp = null;
+
+                const token = win?.g_ck || win?.parent?.g_ck || '';
+                const headers = { 'Accept': 'application/json' };
+                if (token) headers['X-UserToken'] = token;
+
+                if (sysId && sysId !== '-1') {
+                    try {
+                        const q = encodeURIComponent(`element=work_notes^element_id=${sysId}^ORDERBYDESCsys_created_on`);
+                        const res = await win.fetch(
+                            `/api/now/table/sys_journal_field?sysparm_query=${q}&sysparm_fields=sys_created_on&sysparm_display_value=all&sysparm_limit=5`,
+                            { headers, credentials: 'same-origin' });
+                        if (res.ok) {
+                            const data = await res.json();
+                            const records = Array.isArray(data?.result) ? data.result : [];
+                            for (const rec of records) {
+                                const disp = rec?.sys_created_on?.display_value || '';
+                                const raw = rec?.sys_created_on?.value || (typeof rec?.sys_created_on === 'string' ? rec.sys_created_on : '');
+                                if (matchesTargetDateString(disp) || matchesTargetDateString(raw)) {
+                                    hasWorkNotesToday = true;
+                                    latestWorkNoteTimestamp = String(disp || raw).trim();
+                                    break;
+                                }
+                            }
+                        }
+                    } catch {}
+
+                    if (!hasWorkNotesToday) {
+                        try {
+                            const q = encodeURIComponent(`element=work_notes^element_id=${sysId}^ORDERBYDESCsys_created_on`);
+                            const res2 = await win.fetch(
+                                `/sys_journal_field.do?JSONv2&sysparm_query=${q}`,
+                                { headers, credentials: 'same-origin' });
+                            if (res2.ok) {
+                                const data2 = await res2.json();
+                                const records2 = Array.isArray(data2?.records) ? data2.records : [];
+                                for (const rec of records2.slice(0, 5)) {
+                                    const raw = rec?.sys_created_on || '';
+                                    if (matchesTargetDateString(raw)) {
+                                        hasWorkNotesToday = true;
+                                        latestWorkNoteTimestamp = String(raw).trim();
+                                        break;
+                                    }
+                                }
+                            }
+                        } catch {}
+                    }
+                }
+
+                // Fallback: ตรวจจาก Activity Stream บนหน้าฟอร์ม
+                if (!hasWorkNotesToday) {
+                    const cards = Array.from(doc.querySelectorAll('.activities-form li, .sn-widget-list_v2 li, li.h-card'));
+                    for (const card of cards) {
+                        const cardText = (card.textContent || '');
+                        if (!/work\s*notes/i.test(cardText)) continue;
+                        const timeEl = card.querySelector('.date-calendar, .date-timeago, time, .sn-card-component-time, [title]');
+                        const timeText = [
+                            timeEl?.getAttribute?.('title') || '',
+                            timeEl?.getAttribute?.('datetime') || '',
+                            timeEl?.textContent || '',
+                            cardText
+                        ].join(' ');
+                        if (matchesTargetDateString(timeText)) {
+                            hasWorkNotesToday = true;
+                            latestWorkNoteTimestamp = (timeEl?.getAttribute?.('title') || timeEl?.textContent || isoToday).trim();
+                            break;
+                        }
+                    }
+                }
+
+                // 3) อ่านวันที่เป้าหมาย (due_date / u_estimated_delivery)
+                let currentDueDate = '';
+                for (const id of [`${tbl}.${cfg.dateFieldName}`, `sys_readonly.${tbl}.${cfg.dateFieldName}`, cfg.dateFieldName]) {
+                    const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                    const v = readSelectOrText(el);
+                    if (v) { currentDueDate = v; break; }
+                }
+                if (!currentDueDate && win?.g_form && typeof win.g_form.getValue === 'function') {
+                    try { currentDueDate = String(win.g_form.getValue(cfg.dateFieldName) || '').trim(); } catch {}
+                }
+
+                // 4) อ่าน State reason
+                let stateReason = '';
+                for (const rawField of cfg.stateReasonFields || []) {
+                    const f = (rawField || '').trim();
+                    if (!f) continue;
+
+                    const ids = [
+                        `sys_display.${tbl}.${f}`,
+                        `sys_readonly.${tbl}.${f}`,
+                        `${tbl}.${f}`,
+                        f
+                    ];
+                    for (const id of ids) {
+                        const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                        const v = readSelectOrText(el);
+                        if (v) { stateReason = v; break; }
+                    }
+                    if (stateReason) break;
+
+                    try {
+                        if (win?.g_form) {
+                            if (typeof win.g_form.getDisplayValue === 'function') {
+                                const dv = String(win.g_form.getDisplayValue(f) || '').trim();
+                                if (dv && dv !== '-- None --') { stateReason = dv; break; }
+                            }
+                            if (typeof win.g_form.getValue === 'function') {
+                                const gv = String(win.g_form.getValue(f) || '').trim();
+                                if (gv && gv !== '-- None --') { stateReason = gv; break; }
+                            }
+                        }
+                    } catch {}
+                }
+
+                if (!stateReason) {
+                    const reasonKeywords = ['state reason', 'pending reason', 'on hold reason', 'hold reason'];
+                    const labels = Array.from(doc.querySelectorAll('label, .label-text'));
+                    for (const kw of reasonKeywords) {
+                        const matched = labels.find(l => {
+                            const t = (l.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            return t === kw || t.endsWith(' ' + kw) || t.startsWith(kw + ' ');
+                        });
+                        if (!matched) continue;
+                        const labelEl = matched.closest('label') || matched;
+                        const forAttr = labelEl.getAttribute('for') || '';
+                        if (forAttr) {
+                            const target = doc.getElementById(forAttr);
+                            const v = readSelectOrText(target);
+                            if (v) { stateReason = v; break; }
+                        }
+                        const group = labelEl.closest('.form-group, tr');
+                        if (group) {
+                            const ctrl = group.querySelector('select, input[id^=""sys_display.""], input[type=""text""], textarea');
+                            const v = readSelectOrText(ctrl);
+                            if (v) { stateReason = v; break; }
+                        }
+                    }
+                }
+
+                // 5) อ่าน Short Description & Description
+                const readTextField = (fieldNames) => {
+                    for (const f of fieldNames) {
+                        for (const id of [`${tbl}.${f}`, `sys_readonly.${tbl}.${f}`, f]) {
+                            const el = doc.getElementById(id) || doc.querySelector(`[name='${id}']`);
+                            if (el) {
+                                const val = (el.value ?? el.textContent ?? '').trim();
+                                if (val) return val;
+                            }
+                        }
+                        try {
+                            if (win?.g_form && typeof win.g_form.getValue === 'function') {
+                                const gv = String(win.g_form.getValue(f) || '').trim();
+                                if (gv) return gv;
+                            }
+                        } catch {}
+                    }
+                    return null;
+                };
+
+                const shortDescription = readTextField(['short_description', 'incident.short_description', 'request_item.short_description']);
+                const description = readTextField(['description', 'incident.description', 'request_item.description']);
+
+                return JSON.stringify({
+                    HasWorkNotesToday: hasWorkNotesToday,
+                    LatestWorkNoteTimestamp: latestWorkNoteTimestamp,
+                    CurrentDueDate: currentDueDate || null,
+                    StateReason: stateReason || null,
+                    ShortDescription: shortDescription,
+                    Description: description
+                });
+            }",
+            args);
+
+        return JsonSerializer.Deserialize<FridayWorkNotesInspection>(json)
+            ?? new FridayWorkNotesInspection(false, null, null, null, null, null);
     }
 
     private async Task<(ILocator Input, TextFieldInspection Info)> PrepareAndInspectTextFieldAsync(

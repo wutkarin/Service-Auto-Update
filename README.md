@@ -41,6 +41,16 @@
   - ตาราง `incident_task` -> ขยายเวลาฟิลด์ `due_date`
   - ตาราง `sc_task` -> ขยายเวลาฟิลด์ `u_estimated_delivery`
 
+### Job 4: อัปเดต Work notes ประจำวันศุกร์ด้วย AI (`AutoFridayWorkNotes`)
+- ทำงานอัตโนมัติ **ทุกวันศุกร์** (หรือสั่งรันเองได้ทุกวันด้วย `--job4` / `--friday`)
+- ค้นหาเคสทั้ง **`incident_task`** และ **`sc_task`** ที่ **`Active = true`**, **`Assigned to = Me`** และมีสถานะ **`Work In Progress`** หรือ **`Pending`**
+- **กันการรันซ้ำในวันเดียวกัน:** ตรวจสอบประวัติ `work_notes` จาก ServiceNow (`sys_journal_field` + Activity Stream) หากมีการบันทึก Work notes ในวันศุกร์นั้นแล้วจะข้าม (`Skip`) อัตโนมัติ
+- ให้ AI ที่ตั้งค่าไว้ช่วยเขียน Work notes ภาษาไทยที่สุภาพ กระชับ และเป็นมืออาชีพ โดยอ้างอิงจาก:
+  - กำหนดแล้วเสร็จ (`incident_task.due_date` / `sc_task.u_estimated_delivery`)
+  - สถานะปัจจุบันและเหตุผลสถานะ (`State reason`)
+  - บริบทหรือสถานการณ์ปัจจุบันเพิ่มเติมที่กำหนดไว้ใน `AutoFridayWorkNotes.AdditionalContextNote` ใน `appsettings.json` (เช่น `"ช่วงนี้ติดงานเร่งด่วนเกี่ยวกับ Cyber Security"`)
+  - ข้อมูลงานจากไฟล์ Timesheet รอบล่าสุด (`.xlsx` เช่น `Timesheet_16Dec2026.xlsx`) ในโฟลเดอร์ที่กำหนดใน `AutoFridayWorkNotes.TimesheetFolderPath` เพื่อให้ AI เข้าใจภาระงานและกิจกรรมล่าสุดของผู้รับผิดชอบ
+
 ---
 
 ## ความต้องการของระบบ (Prerequisites)
@@ -48,6 +58,27 @@
 - **Windows 10 / 11**
 - **[.NET 10 SDK](https://dotnet.microsoft.com/download)**
 - **Google Chrome** หรือ **Microsoft Edge** ที่ติดตั้งในเครื่อง (หรือใช้ Chromium ของ Playwright)
+
+---
+
+## เลือกใช้ GitHub Copilot CLI
+
+ติดตั้งและล็อกอิน GitHub Copilot CLI ด้วย `copilot login` ก่อน จากนั้นตั้งค่าใน
+`AutoStartAssignedTasks.AcknowledgmentEmail` ของ `appsettings.json`:
+
+```json
+{
+  "AiProvider": "CopilotCli",
+  "CopilotCliPath": "copilot",
+  "CopilotModel": "",
+  "CopilotTimeoutSeconds": 90
+}
+```
+
+ค่าดังกล่าวใช้ทั้งการร่างอีเมลและ Work notes โดย `CopilotModel` ที่ว่างจะใช้โมเดลเริ่มต้นของ CLI
+และ timeout จำกัดอยู่ระหว่าง 15–300 วินาที หากรันเบื้องหลังแล้วไม่พบคำสั่ง ให้ระบุพาธเต็มของ
+`copilot.exe` ใน `CopilotCliPath` การเลือก Copilot จะส่งข้อมูลเคสที่ใช้สร้างข้อความไปยังบริการ Copilot;
+ตรวจสอบนโยบายข้อมูลขององค์กรก่อนใช้งาน
 
 ---
 
@@ -91,6 +122,17 @@
        "ExtendByDays": 7,
        "RequireConfirmation": false
      },
+     "AutoFridayWorkNotes": {
+       "Enabled": true,
+       "TargetDayOfWeek": "Friday",
+       "TargetStates": [
+         "Work In Progress",
+         "Pending"
+       ],
+       "SkipIfWorkNotesAddedToday": true,
+       "AdditionalContextNote": "",
+       "TimesheetFolderPath": "C:\\Users\\karin.pakkeeree\\OneDrive - Accenture\\Work\\time-sheet"
+     },
      "BrowserChannel": "chrome",
      "Headless": false
    }
@@ -106,9 +148,9 @@
 
 ## วิธีสั่งรันใช้งาน (CLI Commands)
 
-### 1. โหมดอัตโนมัติ (Job 1 + Job 2)
+### 1. โหมดอัตโนมัติ (Job 1–4)
 ```powershell
-# รันปกติแบบแสดงหน้าต่าง Chrome
+# รันปกติแบบแสดงหน้าต่าง Chrome (Job 4 จะรันเพิ่มอัตโนมัติเฉพาะวันศุกร์)
 dotnet run
 
 # รันแบบซ่อนหน้าต่าง Chrome (Headless) แต่ยังดู Log สดใน Terminal ได้
@@ -116,11 +158,14 @@ dotnet run -- --headless
 
 # รันแยกโปรเซสเบื้องหลังแบบเงียบสนิท 100% (ซ่อนทั้ง Console และ Chrome)
 powershell -ExecutionPolicy Bypass -File .\run-background.ps1 -Detach
+
+# หรือดับเบิลคลิก / เรียกผ่าน Task Scheduler ด้วย run-hidden.vbs
+wscript .\run-hidden.vbs
 ```
 
 ### 2. เลือกรันเฉพาะ Job หรือเฉพาะตาราง
 ```powershell
-# รันเฉพาะตาราง sc_task อย่างเดียว (ทั้ง Job 1 และ Job 2)
+# รันเฉพาะตาราง sc_task อย่างเดียว
 dotnet run -- --table sc_task
 
 # รันเฉพาะตาราง incident_task อย่างเดียว
@@ -134,6 +179,13 @@ dotnet run -- --uat
 
 # รันเฉพาะ Job 3 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
 dotnet run -- --extend
+
+# รันเฉพาะ Job 4 (อัปเดต Work notes ประจำวันศุกร์ด้วย Cursor CLI สำหรับ WIP / Pending)
+dotnet run -- --job4
+
+# ทดสอบ Job 4 แบบ Dry-Run (เปิดดึงข้อมูลและให้ Cursor CLI สร้างตัวอย่าง Work notes โดยไม่บันทึกลง ServiceNow)
+dotnet run -- --job4 --dry-run
+dotnet run -- --job4 --dry-run --table incident_task --headless
 
 # ผสมตัวกรอง เช่น รันเฉพาะ Job 2 (UAT) แบบซ่อนหน้าต่าง
 dotnet run -- --headless --uat
@@ -229,24 +281,30 @@ Unregister-ScheduledTask -TaskName "ServiceNow-TaskAutoUpdater" -Confirm:$false
 ## โครงสร้างโปรเจกต์และการตรวจสอบ Log
 
 ```text
-├── Program.cs                              # จุดเริ่มต้นโปรแกรม จัดลำดับ Job 1 -> Job 2 และ CLI Options
+├── Program.cs                              # จุดเริ่มต้นโปรแกรม จัดลำดับ Job 1 -> Job 2 -> Job 3 -> Job 4 และ CLI Options
 ├── appsettings.json                        # ไฟล์ตั้งค่าระบบ ตารางเป้าหมาย และเงื่อนไขวันเวลา
 ├── run-background.ps1                      # สคริปต์สำหรับสั่งรันเบื้องหลัง / ผูกกับ Task Scheduler
+├── run-hidden.vbs                          # สคริปต์ VBScript สำหรับรันแบบซ่อนหน้าต่าง Console และ Chrome
 ├── tickets.json / tickets.csv              # ไฟล์ข้อมูลตัวอย่างสำหรับโหมดระบุเลขเคสเอง
 ├── Models/
 │   ├── AppSettings.cs                      # โครงสร้างข้อมูล Configuration
+│   ├── EmailModels.cs                      # โมเดลสำหรับส่งอีเมลผ่าน Azure Logic App
 │   └── TicketModels.cs                     # โมเดลรับส่งข้อมูลเคสและผลลัพธ์
 ├── Helpers/
 │   ├── ServiceNowLocators.cs               # รวม CSS Selectors ทั้งหมดของหน้าเว็บ ServiceNow ไว้จุดเดียว
 │   ├── ServiceNowRouteHelper.cs            # สร้าง URL ตรงและ Encoded Query (sysparm_query)
 │   ├── ServiceNowDateHelper.cs             # แปลง Format วันที่และคำนวณวันศุกร์ที่ N / บวกวันเพิ่ม
+│   ├── ThaiHolidayCalendar.cs              # ปฏิทินวันหยุดนักขัตฤกษ์ไทยสำหรับเลื่อนวันทำการถัดไป
+│   ├── TimesheetReader.cs                  # อ่านไฟล์ Timesheet (.xlsx) รอบล่าสุดสำหรับส่งให้ Cursor CLI ใน Job 4
 │   ├── TicketInputLoader.cs                # ตัวอ่านไฟล์ JSON และ CSV
 │   └── DualConsoleFileWriter.cs            # บันทึกข้อความออกทั้งหน้าจอ Console และไฟล์ Log พร้อมกัน
 └── Services/
     ├── PlaywrightBrowserManager.cs         # จัดการ Persistent Browser Context และโหมด Headless/Visible
     ├── ServiceNowAuthService.cs            # ตรวจจับ Silent SSO Refresh และการรอ Login/MFA
     ├── ServiceNowTicketDiscoveryService.cs # กวาดรายการเคสจากหน้าตาราง List (รองรับหลายหน้า)
-    └── ServiceNowTicketUpdater.cs          # อัปเดตฟิลด์บนฟอร์ม กดปุ่ม UI Action และ Verify ค่าหลังบันทึก
+    ├── ServiceNowTicketUpdater.cs          # อัปเดตฟิลด์บนฟอร์ม กดปุ่ม UI Action และ Verify ค่าหลังบันทึก
+    ├── CursorEmailDrafterService.cs        # เรียก Cursor CLI ช่วย Draft Email และ Work notes ภาษาไทย
+    └── LogicAppEmailService.cs             # ส่งอีเมลแจ้งรับทราบเคสและแจ้งเตือน Error ผ่าน Azure Logic App
 ```
 
 ### ตำแหน่งไฟล์ผลลัพธ์ในโฟลเดอร์ `./logs/`

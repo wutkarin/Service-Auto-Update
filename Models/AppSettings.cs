@@ -6,7 +6,7 @@ public sealed class AppSettings
 
     /// <summary>
     /// โหมดการทำงานเริ่มต้น:
-    /// - "AutomatedJobs"        : รันครบทุก Job อัตโนมัติตามลำดับ (Job 1: รับงานใหม่ -> Job 2: ปิด/ยกเลิกเคส UAT ค้างเกิน 7 วัน -> Job 3: ต่อเวลาเคสใกล้ครบกำหนด)
+    /// - "AutomatedJobs"        : รันครบทุก Job อัตโนมัติตามลำดับ (Job 1: รับงานใหม่ -> Job 2: ปิด/ยกเลิกเคส UAT ค้างเกิน 7 วัน -> Job 3: ต่อเวลาเคสใกล้ครบกำหนด -> Job 4: อัปเดต Work notes ประจำวันศุกร์)
     /// - "ExtendMyDueSoonTasks" : รันเฉพาะโหมดต่อเวลาเคสใกล้ครบกำหนดอย่างเดียว
     /// - "FromFile"             : อ่านรายการเคสจากไฟล์ tickets.json หรือ tickets.csv
     /// </summary>
@@ -46,6 +46,12 @@ public sealed class AppSettings
     /// Job ที่ 3: ดึงเคสที่ Active + Assign หาฉัน + ใกล้ครบกำหนดใน 3 วัน มาขยายเวลา +7 วัน
     /// </summary>
     public AutoExtendDueSoonSettings AutoExtendDueSoon { get; set; } = new();
+
+    /// <summary>
+    /// Job ที่ 4 (ทำงานเฉพาะวันศุกร์): อัปเดต Work notes ประจำสัปดาห์ด้วย Cursor CLI
+    /// สำหรับเคส incident_task และ sc_task ที่สถานะเป็น Work In Progress หรือ Pending (ข้ามหากมี Work notes ในวันศุกร์นั้นแล้ว)
+    /// </summary>
+    public AutoFridayWorkNotesSettings AutoFridayWorkNotes { get; set; } = new();
 
     /// <summary>
     /// ตั้งค่าการส่งอีเมลผ่าน Azure Logic App (HTTP Request Trigger -> Office 365 Send an email V2)
@@ -155,9 +161,18 @@ public sealed class AutoStartAssignedTasksSettings
 public sealed class Job1AcknowledgmentEmailSettings
 {
     /// <summary>
-    /// เปิด/ปิดการให้ Cursor CLI ช่วย Draft Email และส่งผ่าน LogicAppEmailService หลัง Job 1 อัปเดตเคสสำเร็จ
+    /// เปิด/ปิดการให้ AI ช่วย Draft Email และส่งผ่าน LogicAppEmailService หลัง Job 1 อัปเดตเคสสำเร็จ
     /// </summary>
     public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// ผู้ให้บริการ AI ที่ใช้สำหรับ Draft Email และ Work notes:
+    /// - "CursorCli"                   : ใช้ Cursor CLI (`agent`) อย่างเดียว
+    /// - "CopilotCli"                  : ใช้ GitHub Copilot CLI อย่างเดียว
+    /// - "OpenAiApi"                   : ใช้ OpenAI-compatible HTTP API อย่างเดียว
+    /// - "CursorCliWithOpenAiFallback" : ลอง Cursor CLI ก่อน หากล้มเหลวหรือชน Limit ให้สลับไปใช้ OpenAI-compatible API อัตโนมัติ
+    /// </summary>
+    public string AiProvider { get; set; } = "CursorCli";
 
     /// <summary>
     /// ชื่อคำสั่งหรือพาธของ Cursor CLI (ค่าเริ่มต้น "agent")
@@ -165,9 +180,39 @@ public sealed class Job1AcknowledgmentEmailSettings
     public string CursorCliPath { get; set; } = "agent";
 
     /// <summary>
+    /// ชื่อคำสั่งหรือพาธของ GitHub Copilot CLI
+    /// </summary>
+    public string CopilotCliPath { get; set; } = "copilot";
+
+    /// <summary>
+    /// โมเดลสำหรับ Copilot CLI (เว้นว่างเพื่อใช้ค่าเริ่มต้น)
+    /// </summary>
+    public string? CopilotModel { get; set; } = "";
+
+    /// <summary>
+    /// ระยะเวลารอ Copilot CLI สร้างผลลัพธ์ (วินาที)
+    /// </summary>
+    public int CopilotTimeoutSeconds { get; set; } = 90;
+
+    /// <summary>
     /// ระบุโมเดลที่ต้องการให้ Cursor CLI ใช้ (เว้นว่างเพื่อใช้ค่าเริ่มต้นของ Cursor)
     /// </summary>
     public string? Model { get; set; } = "";
+
+    /// <summary>
+    /// Base URL ของ OpenAI-compatible API (เช่น "http://127.0.0.1:20128/v1")
+    /// </summary>
+    public string? OpenAiBaseUrl { get; set; } = "";
+
+    /// <summary>
+    /// API Key สำหรับ Authorization: Bearer {OpenAiApiKey}
+    /// </summary>
+    public string? OpenAiApiKey { get; set; } = "";
+
+    /// <summary>
+    /// ชื่อโมเดลสำหรับ OpenAI-compatible API (หากเว้นว่าง ระบบจะเรียก GET /models เพื่อเลือกโมเดลแรกให้อัตโนมัติ)
+    /// </summary>
+    public string? OpenAiModel { get; set; } = "";
 
     /// <summary>
     /// ระยะเวลา Timeout สำหรับรอ Cursor CLI สร้าง Draft Email (วินาที)
@@ -335,6 +380,58 @@ public sealed class AutoExtendDueSoonSettings
     public int ExtendByDays { get; set; } = 7;
     public bool RequireConfirmation { get; set; } = false;
     public string? WorkNotesTemplate { get; set; } = "";
+    public string? CustomEncodedQuery { get; set; } = "";
+}
+
+public sealed class AutoFridayWorkNotesSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// วันในสัปดาห์ที่ให้ Job 4 ทำงาน (ค่าเริ่มต้น "Friday")
+    /// </summary>
+    public string TargetDayOfWeek { get; set; } = "Friday";
+
+    /// <summary>
+    /// สถานะของเคสที่ต้องการอัปเดต Work notes ประจำสัปดาห์
+    /// </summary>
+    public List<string> TargetStates { get; set; } =
+    [
+        "Work In Progress",
+        "Pending"
+    ];
+
+    /// <summary>
+    /// ข้ามเคสทันทีหากตรวจพบว่ามีการบันทึก Work notes ในวันศุกร์ที่รันแล้ว
+    /// </summary>
+    public bool SkipIfWorkNotesAddedToday { get; set; } = true;
+
+    /// <summary>
+    /// รายชื่อฟิลด์ State reason บนฟอร์ม ServiceNow (ระบบจะค้นหาจาก Label "State reason" เพิ่มเติมด้วย)
+    /// </summary>
+    public List<string> StateReasonFieldNames { get; set; } =
+    [
+        "u_state_reason",
+        "state_reason",
+        "hold_reason",
+        "pending_reason",
+        "u_pending_reason",
+        "u_hold_reason",
+        "u_reason"
+    ];
+
+    /// <summary>
+    /// ข้อความบริบทหรือสถานการณ์ปัจจุบันเพิ่มเติมที่จะส่งให้ Cursor CLI นำไปประกอบการเขียน Work notes ประจำวันศุกร์
+    /// (เช่น "ช่วงนี้ติดงานเร่งด่วนเกี่ยวกับ Cyber Security" — เว้นว่างหากไม่มี)
+    /// </summary>
+    public string? AdditionalContextNote { get; set; } = "";
+
+    /// <summary>
+    /// โฟลเดอร์ที่เก็บไฟล์ Timesheet (.xlsx เช่น Timesheet_16Dec2026.xlsx)
+    /// ระบบจะเลือกไฟล์ของ Period ล่าสุดโดยอัตโนมัติและส่งเนื้อหาให้ Cursor CLI ใช้ประกอบการคิด Work notes ประจำวันศุกร์
+    /// </summary>
+    public string? TimesheetFolderPath { get; set; } = "";
+
     public string? CustomEncodedQuery { get; set; } = "";
 }
 

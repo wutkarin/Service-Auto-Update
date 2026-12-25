@@ -25,20 +25,29 @@ if (settings.ServiceNowBaseUrl.Contains("YOUR_INSTANCE", StringComparison.Ordina
 }
 
 // รองรับ CLI Options:
-// - `dotnet run`                          -> รันครบทั้ง 3 Job ตามลำดับ (Job 1 -> Job 2 UAT -> Job 3 Extend)
+// - `dotnet run`                          -> รันครบทั้ง 4 Job ตามลำดับ (Job 1 -> Job 2 UAT -> Job 3 Extend -> Job 4 Friday Work Notes)
 // - `dotnet run -- --headless`            -> รันแบบซ่อนหน้าต่าง Chrome เบื้องหลัง
 // - `dotnet run -- --visible`             -> บังคับแสดงหน้าต่าง Chrome
 // - `dotnet run -- --job1`                -> รันเฉพาะ Job 1 (Assigned -> Work In Progress + วันศุกร์ที่ 2)
 // - `dotnet run -- --job2` หรือ `--uat`    -> รันเฉพาะ Job 2 (ปิด/ยกเลิกเคส UAT ค้างเกิน 7 วัน ตาม close_notes)
 // - `dotnet run -- --job3` หรือ `--extend` -> รันเฉพาะ Job 3 (ขยายเวลาเคสใกล้ครบกำหนด +7 วัน)
+// - `dotnet run -- --job4` หรือ `--friday` -> รันเฉพาะ Job 4 (อัปเดต Work notes ประจำวันศุกร์ด้วย Cursor CLI สำหรับ WIP / Pending)
 // - `dotnet run -- --table sc_task`       -> กรองเฉพาะตารางที่ระบุ
 // - `dotnet run -- --test-email`          -> ทดสอบส่งอีเมลผ่าน Azure Logic App (ไม่เปิด Chrome)
 // - `dotnet run -- --retry-email TASK...` -> ส่งอีเมลซ้ำแบบ Manual จากผลลัพธ์ล่าสุดใน logs/summary_*.json (ไม่เปิด Chrome)
 // - `dotnet run -- --send-ack TASK...`    -> ดึงข้อมูลจริงจาก ServiceNow (sc_task / incident_task) แล้ว Draft & ส่ง Acknowledgment Email แบบ Manual (ไม่แก้ข้อมูลบนฟอร์ม)
-// - `dotnet run -- --test-cursor-draft`   -> ทดสอบให้ Cursor CLI ช่วย Draft Email แจ้งรับทราบเคส (ไม่เปิด Chrome และไม่ส่งอีเมลจริง)
+// - `dotnet run -- --test-cursor-draft`   -> ทดสอบ AI ที่ตั้งค่าไว้ช่วย Draft Email (ไม่เปิด Chrome และไม่ส่งอีเมลจริง)
 // - `dotnet run -- .\tickets.json`        -> รันโหมดอ่านเคสจากไฟล์ JSON/CSV
 if (args.Any(a => a.Equals("--test-cursor-draft", StringComparison.OrdinalIgnoreCase)))
 {
+    var aiLogPrefix = (settings.AutoStartAssignedTasks.AcknowledgmentEmail.AiProvider ?? "CursorCli")
+        .Trim().ToUpperInvariant() switch
+        {
+            "CURSORCLI" => "CURSOR",
+            "COPILOTCLI" => "COPILOT",
+            "OPENAIAPI" or "OPENAI" => "OPENAI",
+            _ => "AI"
+        };
     var drafter = new CursorEmailDrafterService(
         settings.AutoStartAssignedTasks.AcknowledgmentEmail,
         settings.LogDirectory,
@@ -79,7 +88,7 @@ if (args.Any(a => a.Equals("--test-cursor-draft", StringComparison.OrdinalIgnore
     if (draft.IsSuccess)
     {
         Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine($"[CURSOR] ทดสอบ Draft Email สำเร็จ (Fallback: {draft.UsedFallbackTemplate})");
+        Console.WriteLine($"[{aiLogPrefix}] ทดสอบ Draft Email สำเร็จ (Fallback: {draft.UsedFallbackTemplate})");
         Console.WriteLine($"[SUBJECT] {draft.Subject}");
         if (!string.IsNullOrWhiteSpace(draft.DraftFilePath))
         {
@@ -90,7 +99,7 @@ if (args.Any(a => a.Equals("--test-cursor-draft", StringComparison.OrdinalIgnore
     }
 
     Console.ForegroundColor = ConsoleColor.Red;
-    Console.WriteLine($"[CURSOR] ทดสอบ Draft Email ล้มเหลว: {draft.ErrorMessage}");
+    Console.WriteLine($"[{aiLogPrefix}] ทดสอบ Draft Email ล้มเหลว: {draft.ErrorMessage}");
     Console.ResetColor();
     return 1;
 }
@@ -285,7 +294,11 @@ var hasJob2Flag = args.Any(a => a.Equals("--job2", StringComparison.OrdinalIgnor
                                 a.Equals("--uat", StringComparison.OrdinalIgnoreCase));
 var hasJob3Flag = args.Any(a => a.Equals("--job3", StringComparison.OrdinalIgnoreCase) ||
                                 a.Equals("--extend", StringComparison.OrdinalIgnoreCase));
-var hasAnySpecificJobFlag = hasJob1Flag || hasJob2Flag || hasJob3Flag;
+var hasJob4Flag = args.Any(a => a.Equals("--job4", StringComparison.OrdinalIgnoreCase) ||
+                                a.Equals("--friday", StringComparison.OrdinalIgnoreCase) ||
+                                a.Equals("--friday-notes", StringComparison.OrdinalIgnoreCase));
+var isDryRun = args.Any(a => a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase));
+var hasAnySpecificJobFlag = hasJob1Flag || hasJob2Flag || hasJob3Flag || hasJob4Flag;
 
 string? tableFilter = null;
 for (var i = 0; i < args.Length - 1; i++)
@@ -309,6 +322,19 @@ var runJob3Extend = !isFileMode && (hasJob3Flag || (!hasAnySpecificJobFlag &&
     (settings.ExecutionMode.Equals("AutomatedJobs", StringComparison.OrdinalIgnoreCase) ||
      settings.ExecutionMode.Equals("ExtendMyDueSoonTasks", StringComparison.OrdinalIgnoreCase)) &&
     settings.AutoExtendDueSoon.Enabled));
+
+var fridayTargetDay = Enum.TryParse<DayOfWeek>(
+    settings.AutoFridayWorkNotes.TargetDayOfWeek,
+    ignoreCase: true,
+    out var parsedFridayDay)
+    ? parsedFridayDay
+    : DayOfWeek.Friday;
+
+var isFridayScheduleDay = DateTime.Now.DayOfWeek == fridayTargetDay;
+var runJob4FridayNotes = !isFileMode && (hasJob4Flag || (!hasAnySpecificJobFlag &&
+    settings.ExecutionMode.Equals("AutomatedJobs", StringComparison.OrdinalIgnoreCase) &&
+    settings.AutoFridayWorkNotes.Enabled &&
+    isFridayScheduleDay));
 
 var activeTargets = settings.TaskTableTargets
     .Where(t => t.Enabled && !string.IsNullOrWhiteSpace(t.TableName))
@@ -617,6 +643,90 @@ await using (var browserManager = new PlaywrightBrowserManager(settings))
                 else
                 {
                     Console.WriteLine($"[JOB 3 | {tableName}] ยกเลิกการอัปเดตตามคำสั่งผู้ใช้");
+                }
+            }
+        }
+
+        // =====================================================================
+        // JOB 4 (เฉพาะวันศุกร์ หรือสั่ง --job4/--friday): อัปเดต Work notes ประจำสัปดาห์ด้วย Cursor CLI
+        //        สำหรับเคส incident_task / sc_task ที่ State = Work In Progress หรือ Pending
+        //        (หากมี Work notes ในวันศุกร์นี้แล้วจะข้ามอัตโนมัติ)
+        // =====================================================================
+        if (runJob4FridayNotes)
+        {
+            var job4Cfg = settings.AutoFridayWorkNotes;
+            var targetStates = job4Cfg.TargetStates
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Select(s => s.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (targetStates.Count == 0)
+            {
+                targetStates = ["Work In Progress", "Pending"];
+            }
+
+            foreach (var target in activeTargets)
+            {
+                var tableName = target.TableName.Trim();
+                var dateFieldName = target.DateFieldName.Trim();
+
+                Console.WriteLine();
+                Console.WriteLine("=========================================================================");
+                Console.WriteLine(
+                    $" [JOB 4 | {tableName}] อัปเดต Work notes ประจำวันศุกร์ ({DateTime.Today:yyyy-MM-dd}) ด้วย Cursor CLI{(isDryRun ? " [DRY-RUN]" : "")}");
+                Console.WriteLine(
+                    $"         เงื่อนไข: State IN ({string.Join(" / ", targetStates)}) | ข้ามหากมี Work notes วันนี้แล้ว");
+                Console.WriteLine("=========================================================================");
+
+                var fridayTickets = await discoveryService.DiscoverMyFridayWorkNotesTicketsAsync(
+                    page,
+                    tableName,
+                    dateFieldName,
+                    targetStates);
+
+                if (fridayTickets.Count == 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Green;
+                    Console.WriteLine(
+                        $"[JOB 4 | {tableName}] ไม่พบเคสของคุณที่อยู่ในสถานะ {string.Join(" / ", targetStates)}");
+                    Console.ResetColor();
+                    continue;
+                }
+
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine(
+                    $"[JOB 4 | {tableName}] พบเคสสถานะ {string.Join(" / ", targetStates)} จำนวน {fridayTickets.Count} รายการ:");
+                foreach (var t in fridayTickets)
+                {
+                    var stateInfo = string.IsNullOrWhiteSpace(t.ListDisplayedState) ? "" : $" | State: {t.ListDisplayedState}";
+                    var dueInfo = string.IsNullOrWhiteSpace(t.ListDisplayedDateValue) ? "" : $" | {dateFieldName}: {t.ListDisplayedDateValue}";
+                    var descInfo = string.IsNullOrWhiteSpace(t.ShortDescription) ? "" : $" | {t.ShortDescription}";
+                    Console.WriteLine($"  - {t.TicketNumber}{stateInfo}{dueInfo}{descInfo}");
+                }
+                Console.ResetColor();
+
+                foreach (var discovered in fridayTickets)
+                {
+                    var fridayItem = new TicketUpdateItem
+                    {
+                        JobName = $"Job4_FridayWorkNotes ({tableName})",
+                        TicketNumber = discovered.TicketNumber,
+                        ExplicitTableName = tableName,
+                        DateFieldName = dateFieldName,
+                        ExpectedCurrentStates = targetStates,
+                        ShortDescription = discovered.ShortDescription,
+                        ProcessFridayWorkNotesUpdate = true,
+                        DryRun = isDryRun
+                    };
+
+                    var fridayResult = await updater.UpdateTicketAsync(page, fridayItem);
+                    results.Add(fridayResult);
+
+                    if (!fridayResult.IsSuccess && errorEmailService is not null)
+                    {
+                        await NotifyAssignedToOnTicketErrorAsync(fridayResult, settings, errorEmailService);
+                    }
                 }
             }
         }

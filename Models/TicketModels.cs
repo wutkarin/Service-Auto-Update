@@ -7,6 +7,7 @@ public sealed class TicketUpdateItem
     public string? ExplicitTableName { get; init; }
     public string? DateFieldName { get; init; }
     public string? ExpectedCurrentState { get; init; }
+    public IReadOnlyList<string>? ExpectedCurrentStates { get; init; }
     public string? TargetState { get; init; }
     public string? DueDate { get; init; }
     public DateTime? TargetDueDateTime { get; init; }
@@ -18,6 +19,16 @@ public sealed class TicketUpdateItem
     /// เปิดโหมดอ่านคำสั่ง [Resolved] / [Cancel] จากฟิลด์ close_notes เพื่อกดปุ่มปิดหรือยกเลิกเคสอัตโนมัติ
     /// </summary>
     public bool ProcessCloseNotesDirective { get; init; }
+
+    /// <summary>
+    /// เปิดโหมด Job 4 (วันศุกร์): ตรวจสอบว่ามี Work notes วันนี้แล้วหรือยัง ถ้ายังไม่มีให้ Cursor CLI สร้าง Work notes ประจำสัปดาห์แล้วบันทึก
+    /// </summary>
+    public bool ProcessFridayWorkNotesUpdate { get; init; }
+
+    /// <summary>
+    /// โหมด Dry-Run: ดึงข้อมูลและสร้าง Work notes เพื่อแสดงตัวอย่างเท่านั้น โดยไม่กรอกและไม่กดบันทึกบน ServiceNow
+    /// </summary>
+    public bool DryRun { get; init; }
 
     /// <summary>
     /// ดึงข้อมูลรายละเอียดเคส (Short Description, Description, Raised By, Raised For และอีเมล) เพื่อใช้ Draft Email แจ้งรับทราบปัญหา

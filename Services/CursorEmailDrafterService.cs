@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -33,14 +34,25 @@ public sealed class WorkNotesDraftRequest
     public string? NewDueDate { get; init; }
     public string? AppliedAction { get; init; }
     public string? CloseNotes { get; init; }
+    public bool IsFridayWeeklyUpdate { get; init; }
+    public string? StateReason { get; init; }
+    public string? CurrentDueDate { get; init; }
+    public string? AdditionalContextNote { get; init; }
+    public string? TimesheetFileName { get; init; }
+    public string? TimesheetSummary { get; init; }
 }
 
 /// <summary>
-/// บริการเรียก Cursor CLI (`agent`) แบบ Headless เพื่อช่วย Draft Email ภาษาไทยสุภาพเป็นทางการ
+/// บริการเรียก AI เพื่อช่วย Draft Email ภาษาไทยสุภาพเป็นทางการ
 /// สำหรับแจ้ง Raised By / Raised For ใน Job 1 (Assigned -> Work In Progress)
 /// </summary>
 public sealed class CursorEmailDrafterService
 {
+    private static readonly HttpClient SharedHttpClient = new()
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+
     private static readonly JsonSerializerOptions CaseInsensitiveJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true
@@ -49,6 +61,11 @@ public sealed class CursorEmailDrafterService
     private readonly Job1AcknowledgmentEmailSettings _settings;
     private readonly string _logDirectory;
     private readonly IReadOnlyList<string> _additionalThaiHolidays;
+    private bool _cursorCircuitBreakerTripped;
+    private string? _cursorCircuitBreakerReason;
+    private bool _openAiCircuitBreakerTripped;
+    private string? _openAiCircuitBreakerReason;
+    private string? _cachedOpenAiModel;
 
     private sealed class DraftJsonPayload
     {
@@ -91,15 +108,12 @@ public sealed class CursorEmailDrafterService
         string? cliError = null;
         try
         {
-            var executablePath = ResolveCursorCliExecutable(_settings.CursorCliPath);
-            Console.WriteLine($"[CURSOR] กำลังให้ Cursor CLI ช่วย Draft Email แจ้งรับทราบเคส {displayCaseNumber} (Task: {ticketResult.TicketNumber})...");
-
-            var (exitCode, stdOut, stdErr) = await RunCursorCliAsync(
-                executablePath,
+            var (success, providerLabel, rawOutput, errorDetail) = await InvokeConfiguredAiAsync(
                 prompt,
+                $"Draft Email แจ้งรับทราบเคส {displayCaseNumber} (Task: {ticketResult.TicketNumber})",
                 cancellationToken);
 
-            if (exitCode == 0 && TryExtractDraftJson(stdOut, out var parsed) &&
+            if (success && TryExtractDraftJson(rawOutput, out var parsed) &&
                 !string.IsNullOrWhiteSpace(parsed.Subject) &&
                 !string.IsNullOrWhiteSpace(parsed.Html))
             {
@@ -121,28 +135,31 @@ public sealed class CursorEmailDrafterService
                 };
             }
 
-            var detail = !string.IsNullOrWhiteSpace(stdErr)
-                ? stdErr.Trim()
-                : string.IsNullOrWhiteSpace(stdOut)
-                    ? "(ไม่มีผลลัพธ์จาก Cursor CLI)"
-                    : Truncate(stdOut.Trim(), 400);
-
-            cliError = $"Cursor CLI (exit code {exitCode}) ไม่สามารถสร้าง JSON Draft Email ที่สมบูรณ์ได้: {detail}";
+            cliError = !string.IsNullOrWhiteSpace(errorDetail)
+                ? errorDetail
+                : $"{providerLabel} ไม่สามารถสร้าง JSON Draft Email ที่สมบูรณ์ได้: {Truncate(rawOutput.Trim(), 400)}";
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            cliError = $"Cursor CLI ใช้เวลาเกินกำหนด (Timeout {_settings.CursorTimeoutSeconds} วินาที)";
+            var timeoutSeconds = _settings.AiProvider?.Trim().Equals("CopilotCli", StringComparison.OrdinalIgnoreCase) == true
+                ? _settings.CopilotTimeoutSeconds
+                : _settings.CursorTimeoutSeconds;
+            cliError = $"AI Provider ใช้เวลาเกินกำหนด (Timeout {Math.Clamp(timeoutSeconds, 15, 300)} วินาที)";
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            cliError = $"ไม่สามารถเรียกใช้งาน Cursor CLI ได้: {ex.Message}";
+            cliError = $"ไม่สามารถเรียกใช้งาน AI Provider ได้: {ex.Message}";
         }
 
         if (_settings.FallbackToTemplateOnError)
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine($"[CURSOR] {cliError}");
-            Console.WriteLine($"[CURSOR] ใช้เทมเพลตอีเมลภาษาไทยมาตรฐานแทนสำหรับเคส {displayCaseNumber}");
+            Console.WriteLine($"[AI] {cliError}");
+            Console.WriteLine($"[AI] ใช้เทมเพลตอีเมลภาษาไทยมาตรฐานแทนสำหรับเคส {displayCaseNumber}");
             Console.ResetColor();
 
             var (fallbackSubject, fallbackHtml) = BuildFallbackTemplate(ticketResult, displayCaseNumber, shortDesc, description);
@@ -172,7 +189,7 @@ public sealed class CursorEmailDrafterService
     }
 
     /// <summary>
-    /// ให้ Cursor CLI ช่วยคิดข้อความ Work notes ภาษาไทยที่กระชับ ชัดเจน เหมาะสำหรับบันทึกลง Task ใน ServiceNow
+    /// ให้ AI ช่วยคิดข้อความ Work notes ภาษาไทยที่กระชับ ชัดเจน เหมาะสำหรับบันทึกลง Task ใน ServiceNow
     /// </summary>
     public async Task<string> DraftWorkNotesAsync(
         WorkNotesDraftRequest request,
@@ -183,42 +200,413 @@ public sealed class CursorEmailDrafterService
         var prompt = BuildWorkNotesPrompt(request);
         try
         {
-            var executablePath = ResolveCursorCliExecutable(_settings.CursorCliPath);
-            Console.WriteLine($"[CURSOR] กำลังให้ Cursor CLI ช่วยคิด Work notes สำหรับเคส {request.TicketNumber}...");
-
-            var (exitCode, stdOut, stdErr) = await RunCursorCliAsync(
-                executablePath,
+            var (success, providerLabel, rawOutput, errorDetail) = await InvokeConfiguredAiAsync(
                 prompt,
+                $"คิด Work notes สำหรับเคส {request.TicketNumber}",
                 cancellationToken);
 
-            if (exitCode == 0 && TryExtractWorkNotesText(stdOut, out var noteText) &&
+            if (success && TryExtractWorkNotesText(rawOutput, out var noteText) &&
                 !string.IsNullOrWhiteSpace(noteText))
             {
-                Console.WriteLine($"[CURSOR] สร้าง Work notes สำหรับเคส {request.TicketNumber} สำเร็จ: {Truncate(noteText, 140)}");
+                Console.WriteLine($"[AI]     สร้าง Work notes สำหรับเคส {request.TicketNumber} ({providerLabel}) สำเร็จ: {Truncate(noteText, 140)}");
                 return noteText.Trim();
             }
 
-            var detail = !string.IsNullOrWhiteSpace(stdErr)
-                ? stdErr.Trim()
-                : Truncate(stdOut.Trim(), 250);
+            var detail = !string.IsNullOrWhiteSpace(errorDetail)
+                ? errorDetail
+                : Truncate(rawOutput.Trim(), 250);
+
             Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine($"[CURSOR] ไม่สามารถสร้าง Work notes จาก Cursor CLI ได้ ({detail}) -> ใช้ข้อความมาตรฐานแทน");
+            Console.WriteLine($"[AI]     ไม่สามารถสร้าง Work notes จาก {providerLabel} ได้ ({detail}) -> ใช้ข้อความมาตรฐานแทน");
             Console.ResetColor();
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine($"[CURSOR] Cursor CLI ใช้เวลาเกินกำหนดขณะคิด Work notes สำหรับ {request.TicketNumber} -> ใช้ข้อความมาตรฐานแทน");
+            Console.WriteLine($"[AI]     AI Provider ใช้เวลาเกินกำหนดขณะคิด Work notes สำหรับ {request.TicketNumber} -> ใช้ข้อความมาตรฐานแทน");
             Console.ResetColor();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine($"[CURSOR] เรียก Cursor CLI เพื่อคิด Work notes ไม่สำเร็จ: {ex.Message} -> ใช้ข้อความมาตรฐานแทน");
+            Console.WriteLine($"[AI]     เรียก AI Provider เพื่อคิด Work notes ไม่สำเร็จ: {ex.Message} -> ใช้ข้อความมาตรฐานแทน");
             Console.ResetColor();
         }
 
         return BuildFallbackWorkNotes(request);
+    }
+
+    private async Task<(bool Success, string ProviderLabel, string Output, string? ErrorDetail)> InvokeConfiguredAiAsync(
+        string prompt,
+        string taskDescription,
+        CancellationToken cancellationToken)
+    {
+        var provider = (_settings.AiProvider ?? "CursorCli").Trim();
+
+        if (provider.Equals("OpenAiApi", StringComparison.OrdinalIgnoreCase) ||
+            provider.Equals("OpenAI", StringComparison.OrdinalIgnoreCase))
+        {
+            return await TryInvokeOpenAiApiAsync(prompt, taskDescription, cancellationToken);
+        }
+
+        if (provider.Equals("CopilotCli", StringComparison.OrdinalIgnoreCase))
+        {
+            return await TryInvokeCopilotCliAsync(prompt, taskDescription, cancellationToken);
+        }
+
+        if (provider.Equals("CursorCliWithOpenAiFallback", StringComparison.OrdinalIgnoreCase) ||
+            provider.Equals("Auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var cursorResult = await TryInvokeCursorCliAsync(prompt, taskDescription, cancellationToken);
+            if (cursorResult.Success)
+            {
+                return cursorResult;
+            }
+
+            if (IsOpenAiConfigured())
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine($"[AI]     Cursor CLI ไม่พร้อมใช้งาน ({cursorResult.ErrorDetail}) -> สลับไปใช้ OpenAI API แทน...");
+                Console.ResetColor();
+                return await TryInvokeOpenAiApiAsync(prompt, taskDescription, cancellationToken);
+            }
+
+            return cursorResult;
+        }
+
+        return await TryInvokeCursorCliAsync(prompt, taskDescription, cancellationToken);
+    }
+
+    private bool IsOpenAiConfigured() =>
+        !string.IsNullOrWhiteSpace(_settings.OpenAiBaseUrl) &&
+        !string.IsNullOrWhiteSpace(_settings.OpenAiApiKey);
+
+    private async Task<(bool Success, string ProviderLabel, string Output, string? ErrorDetail)> TryInvokeCopilotCliAsync(
+        string prompt,
+        string taskDescription,
+        CancellationToken cancellationToken)
+    {
+        const string label = "Copilot CLI";
+        var executablePath = ResolveCliExecutable(_settings.CopilotCliPath, "copilot");
+        Console.WriteLine($"[COPILOT] กำลังให้ Copilot CLI ช่วย{taskDescription}...");
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executablePath,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add("--silent");
+        startInfo.ArgumentList.Add("--no-custom-instructions");
+        startInfo.ArgumentList.Add("--disable-builtin-mcps");
+        startInfo.ArgumentList.Add("--no-ask-user");
+        startInfo.ArgumentList.Add("--available-tools=none");
+        if (!string.IsNullOrWhiteSpace(_settings.CopilotModel))
+        {
+            startInfo.ArgumentList.Add("--model");
+            startInfo.ArgumentList.Add(_settings.CopilotModel.Trim());
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        if (!process.Start())
+        {
+            throw new InvalidOperationException($"ไม่สามารถเริ่มโปรเซส '{executablePath}' ได้");
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_settings.CopilotTimeoutSeconds, 15, 300)));
+        var stdOutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+        var stdErrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+        try
+        {
+            await process.StandardInput.WriteAsync(prompt.AsMemory(), timeoutCts.Token);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(timeoutCts.Token);
+            var stdOut = await stdOutTask;
+            var stdErr = await stdErrTask;
+            if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdOut))
+            {
+                return (true, label, stdOut, null);
+            }
+
+            var detail = !string.IsNullOrWhiteSpace(stdErr)
+                ? stdErr.Trim()
+                : string.IsNullOrWhiteSpace(stdOut)
+                    ? "(ไม่มีผลลัพธ์จาก Copilot CLI)"
+                    : Truncate(stdOut.Trim(), 300);
+            return (false, label, stdOut, $"Copilot CLI (exit code {process.ExitCode}): {detail}");
+        }
+        catch
+        {
+            TryKillProcess(process);
+            throw;
+        }
+    }
+
+    private async Task<(bool Success, string ProviderLabel, string Output, string? ErrorDetail)> TryInvokeCursorCliAsync(
+        string prompt,
+        string taskDescription,
+        CancellationToken cancellationToken)
+    {
+        const string label = "Cursor CLI";
+        if (_cursorCircuitBreakerTripped)
+        {
+            return (false, label, "", $"Circuit Breaker ทำงานเนื่องจากชน Usage/Rate Limit ก่อนหน้านี้ ({_cursorCircuitBreakerReason})");
+        }
+
+        var executablePath = ResolveCliExecutable(_settings.CursorCliPath, "agent");
+        Console.WriteLine($"[CURSOR] กำลังให้ Cursor CLI ช่วย{taskDescription}...");
+
+        var (exitCode, stdOut, stdErr) = await RunCursorCliAsync(executablePath, prompt, cancellationToken);
+        if (exitCode == 0 && !string.IsNullOrWhiteSpace(stdOut))
+        {
+            return (true, label, stdOut, null);
+        }
+
+        var detail = !string.IsNullOrWhiteSpace(stdErr)
+            ? stdErr.Trim()
+            : string.IsNullOrWhiteSpace(stdOut)
+                ? "(ไม่มีผลลัพธ์จาก Cursor CLI)"
+                : Truncate(stdOut.Trim(), 300);
+
+        if (IsUsageOrRateLimitError(stdErr) || IsUsageOrRateLimitError(stdOut))
+        {
+            TripCursorCircuitBreaker(detail);
+        }
+
+        return (false, label, stdOut, $"Cursor CLI (exit code {exitCode}): {detail}");
+    }
+
+    private async Task<(bool Success, string ProviderLabel, string Output, string? ErrorDetail)> TryInvokeOpenAiApiAsync(
+        string prompt,
+        string taskDescription,
+        CancellationToken cancellationToken)
+    {
+        const string label = "OpenAI API";
+        if (!IsOpenAiConfigured())
+        {
+            return (false, label, "", "ยังไม่ได้ตั้งค่า OpenAiBaseUrl หรือ OpenAiApiKey ใน appsettings.json");
+        }
+
+        if (_openAiCircuitBreakerTripped)
+        {
+            return (false, label, "", $"Circuit Breaker ทำงานเนื่องจาก OpenAI API ชน Limit ก่อนหน้านี้ ({_openAiCircuitBreakerReason})");
+        }
+
+        var baseUrl = _settings.OpenAiBaseUrl!.Trim().TrimEnd('/');
+        var apiKey = _settings.OpenAiApiKey!.Trim();
+        var model = await ResolveOpenAiModelAsync(baseUrl, apiKey, cancellationToken);
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            return (false, label, "", $"ไม่สามารถระบุชื่อโมเดลได้ (OpenAiModel ว่างและเรียก {baseUrl}/models ไม่สำเร็จ)");
+        }
+
+        Console.WriteLine($"[OPENAI] กำลังเรียก {baseUrl}/chat/completions (model={model}) เพื่อช่วย{taskDescription}...");
+
+        var timeoutSeconds = Math.Clamp(_settings.CursorTimeoutSeconds, 15, 300);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+        var payload = new
+        {
+            model,
+            messages = new[]
+            {
+                new { role = "user", content = prompt }
+            },
+            temperature = 0.4
+        };
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/chat/completions");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        req.Content = new StringContent(
+            JsonSerializer.Serialize(payload),
+            Encoding.UTF8,
+            "application/json");
+
+        using var res = await SharedHttpClient.SendAsync(req, timeoutCts.Token);
+        var body = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+
+        if (!res.IsSuccessStatusCode)
+        {
+            var errDetail = $"HTTP {(int)res.StatusCode}: {Truncate(body.Trim(), 300)}";
+            if ((int)res.StatusCode == 429 || IsUsageOrRateLimitError(body))
+            {
+                TripOpenAiCircuitBreaker(errDetail);
+            }
+            return (false, label, "", errDetail);
+        }
+
+        var content = TryExtractOpenAiChoiceContent(body);
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            return (false, label, "", $"ไม่พบข้อความตอบกลับจาก OpenAI API: {Truncate(body.Trim(), 300)}");
+        }
+
+        return (true, $"{label}/{model}", content, null);
+    }
+
+    private async Task<string?> ResolveOpenAiModelAsync(string baseUrl, string apiKey, CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(_settings.OpenAiModel))
+        {
+            return _settings.OpenAiModel.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_cachedOpenAiModel))
+        {
+            return _cachedOpenAiModel;
+        }
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/models");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+            using var res = await SharedHttpClient.SendAsync(req, timeoutCts.Token);
+            if (!res.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var json = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("data", out var dataEl) &&
+                dataEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in dataEl.EnumerateArray())
+                {
+                    if (item.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                    {
+                        var id = idEl.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(id))
+                        {
+                            _cachedOpenAiModel = id;
+                            Console.WriteLine($"[OPENAI] เลือกโมเดลเริ่มต้นอัตโนมัติจาก /models: {_cachedOpenAiModel}");
+                            return _cachedOpenAiModel;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.DarkYellow;
+            Console.WriteLine($"[OPENAI] ไม่สามารถดึงรายชื่อโมเดลจาก {baseUrl}/models ได้: {ex.Message}");
+            Console.ResetColor();
+        }
+
+        return null;
+    }
+
+    private static string? TryExtractOpenAiChoiceContent(string responseJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(responseJson);
+            if (!doc.RootElement.TryGetProperty("choices", out var choices) ||
+                choices.ValueKind != JsonValueKind.Array ||
+                choices.GetArrayLength() == 0)
+            {
+                return null;
+            }
+
+            var first = choices[0];
+            if (!first.TryGetProperty("message", out var msg) ||
+                !msg.TryGetProperty("content", out var contentEl))
+            {
+                return null;
+            }
+
+            if (contentEl.ValueKind == JsonValueKind.String)
+            {
+                return contentEl.GetString()?.Trim();
+            }
+
+            if (contentEl.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new StringBuilder();
+                foreach (var part in contentEl.EnumerateArray())
+                {
+                    if (part.TryGetProperty("text", out var textEl) && textEl.ValueKind == JsonValueKind.String)
+                    {
+                        sb.Append(textEl.GetString());
+                    }
+                }
+                return sb.ToString().Trim();
+            }
+        }
+        catch
+        {
+            // ignore parse errors
+        }
+
+        return null;
+    }
+
+    private void TripCursorCircuitBreaker(string reason)
+    {
+        if (_cursorCircuitBreakerTripped)
+        {
+            return;
+        }
+
+        _cursorCircuitBreakerTripped = true;
+        _cursorCircuitBreakerReason = Truncate(reason, 200);
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine(
+            "[CURSOR] ตรวจพบ Usage/Rate Limit -> เปิด Circuit Breaker หยุดเรียก Cursor CLI ตลอดรอบการทำงานนี้");
+        Console.ResetColor();
+    }
+
+    private void TripOpenAiCircuitBreaker(string reason)
+    {
+        if (_openAiCircuitBreakerTripped)
+        {
+            return;
+        }
+
+        _openAiCircuitBreakerTripped = true;
+        _openAiCircuitBreakerReason = Truncate(reason, 200);
+        Console.ForegroundColor = ConsoleColor.Red;
+        Console.WriteLine(
+            "[OPENAI] ตรวจพบ Usage/Rate Limit -> เปิด Circuit Breaker หยุดเรียก OpenAI API ตลอดรอบการทำงานนี้");
+        Console.ResetColor();
+    }
+
+    private static bool IsUsageOrRateLimitError(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        return text.Contains("usage limit", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("quota exceeded", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("quota limit", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("too many requests", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("hit your limit", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("credit limit", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("out of credits", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("http 429", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("status 429", StringComparison.OrdinalIgnoreCase);
     }
 
     private string BuildWorkNotesPrompt(WorkNotesDraftRequest request)
@@ -230,10 +618,62 @@ public sealed class CursorEmailDrafterService
             ? "Service Request / Catalog Task (งานคำขอที่ลูกค้าส่งมาให้ทาง IT ONE ดำเนินการ ไม่ใช่การแจ้งปัญหา)"
             : "Incident Task (งานตรวจสอบและแก้ไขปัญหา)";
 
-        var oldDueDate = ResolveBusinessDueDateDisplay(request.PreviousDueDate, "-");
-        var newDueDate = ResolveBusinessDueDateDisplay(request.NewDueDate, "-");
         var safeShortDesc = string.IsNullOrWhiteSpace(request.ShortDescription) ? "(ไม่ระบุ)" : Truncate(request.ShortDescription.Trim(), 300);
         var safeDesc = string.IsNullOrWhiteSpace(request.Description) ? "(ไม่มี)" : Truncate(request.Description.Trim(), 1000);
+
+        if (request.IsFridayWeeklyUpdate)
+        {
+            var currentDueDate = ResolveBusinessDueDateDisplay(request.CurrentDueDate ?? request.NewDueDate, "(ยังไม่ระบุวันที่)");
+            var currentState = string.IsNullOrWhiteSpace(request.PreviousState) ? "Work In Progress" : request.PreviousState.Trim();
+            var stateReason = string.IsNullOrWhiteSpace(request.StateReason) ? "(ไม่มี)" : request.StateReason.Trim();
+            var additionalContext = string.IsNullOrWhiteSpace(request.AdditionalContextNote)
+                ? "(ไม่มี)"
+                : Truncate(request.AdditionalContextNote.Trim(), 500);
+            var timesheetContext = string.IsNullOrWhiteSpace(request.TimesheetSummary)
+                ? "(ไม่มี)"
+                : Truncate(request.TimesheetSummary.Trim(), 2500);
+
+            return $$"""
+                คุณคือผู้ช่วยเขียน Work notes ประจำสัปดาห์ (วันศุกร์) บนระบบ ServiceNow ในมุมมองของผู้รับผิดชอบเคสโดยตรง (แทนตัวเองว่า "ผม")
+                กรุณาเขียนข้อความ Work notes ภาษาไทยที่สุภาพ เป็นกันเอง อ่านง่าย จริงใจ และเป็นธรรมชาติ (ความยาว 3-4 ประโยค) เพื่ออัปเดตความคืบหน้าประจำวันศุกร์ลงใน Task
+
+                ข้อมูลเคสปัจจุบัน:
+                - ประเภทงาน: {{taskTypeLabel}}
+                - หมายเลข Task: {{request.TicketNumber}}
+                - สถานะปัจจุบัน (State): {{currentState}}
+                - เหตุผลสถานะ (State reason): {{stateReason}}
+                - กำหนดแล้วเสร็จ ({{request.DateFieldName ?? "due_date"}}): {{currentDueDate}}
+                - หัวข้อ (Short Description): {{safeShortDesc}}
+                - รายละเอียด (Description): {{safeDesc}}
+                - สถานการณ์/หมายเหตุเพิ่มเติมจากผู้รับผิดชอบ: {{additionalContext}}
+
+                ข้อมูลงานที่ผู้รับผิดชอบกำลังดำเนินการอยู่ใน Timesheet รอบล่าสุด:
+                {{timesheetContext}}
+
+                ข้อกำหนดสำคัญ:
+                1. เป็นข้อความธรรมดา (Plain Text) เท่านั้น ห้ามใช้ HTML, ห้ามใช้ Markdown (** หรือ #), ห้ามใส่คำทักทายหรือคำลงท้ายแบบอีเมล
+                2. ใช้สรรพนามแทนตัวเองว่า "ผม" เท่านั้น (ห้ามใช้คำว่า "ทีม" หรือ "ทางทีม") เพราะเคสนี้ Assign มาที่ผมโดยตรง
+                3. ใช้ภาษาที่สุภาพและเป็นกันเองมากขึ้น เหมือนผมพิมพ์อัปเดตให้เพื่อนร่วมงาน/ผู้ใช้งานอ่านเอง ไม่แข็งหรือเป็นทางการเกินไป และมีความยาว 3-4 ประโยค
+                4. ห้ามทวนหรือระบุชื่อสถานะ (เช่น ห้ามเขียนว่า "ขณะนี้อยู่ในสถานะ Pending" หรือ "อยู่ในสถานะ Work In Progress") ให้สื่อเป็นเหตุผลหรือความคืบหน้าโดยตรงแทน
+                5. ระบุให้ชัดเจนว่าคาดว่าจะแล้วเสร็จภายในวันไหน โดยอ้างอิงจาก "กำหนดแล้วเสร็จ" ({{currentDueDate}}) ให้แสดงเฉพาะวันที่ (yyyy-MM-dd) ไม่ต้องระบุเวลา (หากยังไม่ระบุวันที่ ให้แจ้งว่ากำลังเร่งดำเนินการและจะแจ้งกำหนดแล้วเสร็จให้ทราบโดยเร็ว)
+                6. อธิบายเหตุผลหรือความคืบหน้าสั้นๆ ให้สอดคล้องกับข้อมูลเคสและบริบทงานปัจจุบัน:
+                   - หากมี State reason ให้สื่อเหตุผลสั้นๆ ตาม State reason นั้นอย่างสุภาพและเป็นธรรมชาติ
+                   - หากหมายเลข {{request.TicketNumber}} ปรากฏอยู่ใน Timesheet รอบล่าสุด ให้อ้างอิงความคืบหน้าของเคสนี้ให้สอดคล้องกัน
+                   - หากมีงานด่วนหรือภาระงานอื่นใน Timesheet รอบล่าสุด หรือมี "สถานการณ์/หมายเหตุเพิ่มเติมจากผู้รับผิดชอบ" สามารถนำมาอธิบายภาพรวมภาระงานอย่างสุภาพและเป็นธรรมชาติได้ แต่ห้ามระบุหมายเลขเคสของงานอื่นที่ไม่เกี่ยวข้องลงใน Work notes ของเคสนี้
+                   - ห้ามแต่งเติมข้อเท็จจริงทางเทคนิคที่ไม่มีอยู่ในข้อมูล
+                7. ห้ามใช้คำว่า "ขอความเห็นใจ" ให้ปิดท้ายอย่างสุภาพและเป็นกันเอง เช่น ขออภัยในความไม่สะดวก และหากมีความคืบหน้าเพิ่มเติมจะรีบอัปเดตให้ทราบครับ
+                8. หากเป็น Service Request / Catalog Task (sc_task) ห้ามใช้คำว่า "ปัญหา" หรือ "แก้ไขปัญหา" ให้ใช้คำว่า "คำขอ" หรือ "ดำเนินการตามคำขอ" แทน
+
+                รูปแบบคำตอบ:
+                ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอื่นหรือ Markdown Code Fence ครอบ:
+                {
+                  "work_notes": "ข้อความ Work notes ภาษาไทย 3-4 ประโยค"
+                }
+                """;
+        }
+
+        var oldDueDate = ResolveBusinessDueDateDisplay(request.PreviousDueDate, "-");
+        var newDueDate = ResolveBusinessDueDateDisplay(request.NewDueDate, "-");
         var safeCloseNotes = string.IsNullOrWhiteSpace(request.CloseNotes) ? "(ไม่มี)" : Truncate(request.CloseNotes.Trim(), 500);
 
         return $$"""
@@ -269,6 +709,31 @@ public sealed class CursorEmailDrafterService
         var isServiceRequest = request.TableName.Equals("sc_task", StringComparison.OrdinalIgnoreCase) ||
                                request.TableName.Equals("sc_req_item", StringComparison.OrdinalIgnoreCase) ||
                                request.TableName.Equals("sc_request", StringComparison.OrdinalIgnoreCase);
+
+        if (request.IsFridayWeeklyUpdate)
+        {
+            var dueStr = ResolveBusinessDueDateDisplay(request.CurrentDueDate ?? request.NewDueDate, "");
+            var duePhrase = string.IsNullOrWhiteSpace(dueStr)
+                ? "โดยผมจะรีบดำเนินการและแจ้งกำหนดแล้วเสร็จให้ทราบอีกทีครับ"
+                : $"เบื้องต้นผมประเมินว่าจะแล้วเสร็จภายในวันที่ {dueStr} ครับ";
+            var extraContextPhrase = string.IsNullOrWhiteSpace(request.AdditionalContextNote)
+                ? ""
+                : $" พอดี{request.AdditionalContextNote.Trim()} เลยอาจใช้เวลาในการจัดคิวงานเพิ่มขึ้นเล็กน้อยครับ";
+            var state = request.PreviousState?.Trim() ?? "Work In Progress";
+
+            if (state.Equals("Pending", StringComparison.OrdinalIgnoreCase))
+            {
+                var reasonPart = string.IsNullOrWhiteSpace(request.StateReason)
+                    ? "ตอนนี้ผมยังอยู่ระหว่างรอข้อมูลและประสานงานกับผู้เกี่ยวข้องเพิ่มเติมอยู่ครับ"
+                    : $"ตอนนี้ผมยังติดขั้นตอนในส่วนของ {request.StateReason.Trim()} อยู่ครับ";
+                return $"อัปเดตความคืบหน้าประจำสัปดาห์ครับ {reasonPart} {duePhrase}{extraContextPhrase} ผมยังคงติดตามงานนี้ให้อยู่อย่างต่อเนื่อง หากมีความคืบหน้าเพิ่มเติมจะรีบมาอัปเดตให้ทราบนะครับ ขออภัยในความไม่สะดวกด้วยครับ";
+            }
+
+            var workPhrase = isServiceRequest
+                ? "ตอนนี้ผมกำลังทยอยดำเนินการตามคำขอให้อยู่อย่างต่อเนื่องครับ"
+                : "ตอนนี้ผมกำลังไล่ตรวจสอบและแก้ไขให้อยู่อย่างต่อเนื่องครับ";
+            return $"อัปเดตความคืบหน้าประจำสัปดาห์ครับ {workPhrase} {duePhrase}{extraContextPhrase} หากมีความคืบหน้าเพิ่มเติมผมจะรีบมาอัปเดตให้ทราบนะครับ ขออภัยในความไม่สะดวกด้วยครับ";
+        }
 
         var oldDueDate = ResolveBusinessDueDateDisplay(request.PreviousDueDate, "");
         var newDueDate = ResolveBusinessDueDateDisplay(request.NewDueDate, "");
@@ -414,13 +879,14 @@ public sealed class CursorEmailDrafterService
         if (isServiceRequest)
         {
             return $$"""
-                คุณคือผู้ช่วยเขียนอีเมลภาษาไทยระดับมืออาชีพสำหรับทีม IT Support (IT ONE)
-                กรุณา Draft อีเมลแจ้งรับคำขอ (Service Request Acknowledgment Email) ถึงผู้ขอรับบริการ (Requested For) และผู้เปิดคำขอ (Opened By) ด้วยภาษาไทยที่สุภาพ เป็นทางการ กระชับ และชัดเจน
+                คุณคือผู้ช่วยเขียนอีเมลภาษาไทยในมุมมองของผู้รับผิดชอบเคสโดยตรง (แทนตัวเองว่า "ผม")
+                กรุณา Draft อีเมลแจ้งรับคำขอ (Service Request Acknowledgment Email) ถึงผู้ขอรับบริการ (Requested For) และผู้เปิดคำขอ (Opened By) ด้วยภาษาพูดที่สุภาพ เป็นกันเอง อ่านง่าย เป็นธรรมชาติ เหมือนคนพิมพ์ส่งเอง ไม่ใช้ภาษาทางการแข็งๆ
 
                 ข้อควรระวังสำคัญ:
-                - รายการนี้เป็น Service Request / Catalog Task (งานคำขอที่ลูกค้าส่งมาให้ทาง IT ONE ดำเนินการ ไม่ใช่การแจ้งปัญหาหรือ Incident)
+                - รายการนี้เป็น Service Request / Catalog Task (งานคำขอที่ลูกค้าส่งมาให้ดำเนินการ ไม่ใช่การแจ้งปัญหาหรือ Incident)
                 - ห้ามใช้คำว่า "ปัญหา", "ประเด็นปัญหา", "แก้ไขปัญหา" หรือ "ตรวจสอบและแก้ไข" ให้ใช้คำว่า "คำขอ", "รายละเอียดคำขอ" และ "ดำเนินการตามคำขอ" แทน
-                - ห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress" หรือกล่าวถึงการเปลี่ยนสถานะเคส
+                - ห้ามกล่าวถึงการปรับสถานะหรือระบุชื่อสถานะเคสใดๆ ทั้งสิ้น (เช่น ห้ามเขียนว่า "ปรับสถานะเป็น Work In Progress", "เปลี่ยนสถานะ", "Assigned", "Work In Progress") ให้ใช้ภาษาพูดธรรมชาติแทน เช่น "ผมได้รับคำขอไว้เรียบร้อยแล้วครับ ตอนนี้กำลังเริ่มดำเนินการให้ครับ"
+                - ใช้คำว่า "ผม" แทนตัวเองอย่างเป็นธรรมชาติ (ไม่ใช้ภาษาราชการแข็งๆ อย่าง "ทางทีมสนับสนุนระบบขอเรียนแจ้งว่า..." หรือ "จึงเรียนมาเพื่อโปรดทราบ")
 
                 ข้อมูลคำขอจาก ServiceNow:
                 - ประเภทงาน: Service Request / Catalog Task (งานคำขอให้ดำเนินการ)
@@ -434,12 +900,12 @@ public sealed class CursorEmailDrafterService
                 {{safeDesc}}
 
                 ข้อกำหนดของอีเมล:
-                1. ขึ้นต้นคำทักทายอย่างสุภาพโดยอ้างอิงชื่อ Requested For / Opened By (หากมีชื่อ) เช่น "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "เรียน ท่านผู้ขอรับบริการและผู้เกี่ยวข้อง")
-                2. แจ้งให้ทราบว่าทางทีมได้รับคำขอและรายละเอียดของรายการหมายเลข {{displayCaseNumber}} เรียบร้อยแล้ว และอยู่ระหว่างดำเนินการให้ตามคำขอโดยเร็วที่สุด (ให้ใช้หมายเลข {{displayCaseNumber}} เสมอ และห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress")
-                3. สรุปรายละเอียดคำขอจาก Short Description และ Description อย่างกระชับ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
-                4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) โดยแสดงเฉพาะวันที่ไม่ต้องระบุเวลา พร้อมแจ้งว่าจะอัปเดตความคืบหน้าหรือแจ้งให้ทราบอีกครั้งเมื่อดำเนินการเรียบร้อยแล้ว (ไม่ต้องเขียนวันที่ซ้ำซ้อนหลายย่อหน้าหากแสดงไว้ในกล่องสรุปแล้ว)
+                1. ขึ้นต้นคำทักทายอย่างสุภาพเป็นกันเองโดยอ้างอิงชื่อ Requested For / Opened By (หากมีชื่อ) เช่น "สวัสดีครับ คุณ..." หรือ "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "สวัสดีครับ")
+                2. แจ้งด้วยภาษาพูดสุภาพว่าผมได้รับคำขอหมายเลข {{displayCaseNumber}} ไว้เรียบร้อยแล้ว และกำลังเริ่มดำเนินการให้ตามคำขอโดยเร็วที่สุด (ใช้หมายเลข {{displayCaseNumber}} เสมอ และห้ามพูดถึงชื่อสถานะหรือการปรับสถานะเด็ดขาด)
+                3. สรุปรายละเอียดคำขอจาก Short Description และ Description อย่างกระชับ เป็นธรรมชาติ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
+                4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) โดยแสดงเฉพาะวันที่ไม่ต้องระบุเวลา พร้อมแจ้งว่าจะรีบอัปเดตหรือแจ้งให้ทราบอีกครั้งเมื่อดำเนินการเรียบร้อยแล้ว (ไม่ต้องเขียนวันที่ซ้ำซ้อนหลายย่อหน้าหากแสดงไว้ในกล่องสรุปแล้ว)
                 5. ลงท้ายอีเมลทุกครั้งด้วยรูปแบบนี้เท่านั้น (ขึ้นบรรทัดใหม่ระหว่างคำลงท้ายและชื่อ):
-                   ขอแสดงความนับถือ
+                   ขอบคุณครับ
                    {{signatureName}}
                 6. การจัดรูปแบบ HTML (สำคัญมาก — ต้องสวยงาม อ่านง่าย และใช้ใน Outlook ได้ดี):
                    - บังคับฟอนต์ทุกส่วนเป็น font-family: Tahoma, sans-serif; และขนาด font-size: 10pt; เท่านั้น (ห้ามใช้ฟอนต์อื่นหรือขนาดอื่น และไม่ต้องมี <html> หรือ <body> tag)
@@ -451,17 +917,18 @@ public sealed class CursorEmailDrafterService
                 ให้ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอธิบายอื่นหรือ Markdown Code Fence ครอบ:
                 {
                   "subject": "หัวข้ออีเมลภาษาไทยที่สุภาพเกี่ยวกับการรับคำขอดำเนินการและมีหมายเลข {{displayCaseNumber}}",
-                  "html": "<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\"><p>...</p><div style=\"background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;\">...</div><p>ขอแสดงความนับถือ<br/>{{signatureName}}</p></div>"
+                  "html": "<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\"><p>...</p><div style=\"background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;\">...</div><p>ขอบคุณครับ<br/>{{signatureName}}</p></div>"
                 }
                 """;
         }
 
         return $$"""
-            คุณคือผู้ช่วยเขียนอีเมลภาษาไทยระดับมืออาชีพสำหรับทีม IT Support
-            กรุณา Draft อีเมลแจ้งรับทราบปัญหา (Acknowledgment Email) ถึงผู้แจ้ง (Raised By) และผู้ใช้งาน/ผู้ได้รับผลกระทบ (Raised For) ด้วยภาษาไทยที่สุภาพ เป็นทางการ กระชับ และชัดเจน
+            คุณคือผู้ช่วยเขียนอีเมลภาษาไทยในมุมมองของผู้รับผิดชอบเคสโดยตรง (แทนตัวเองว่า "ผม")
+            กรุณา Draft อีเมลแจ้งรับทราบปัญหา (Acknowledgment Email) ถึงผู้แจ้ง (Raised By) และผู้ใช้งาน/ผู้ได้รับผลกระทบ (Raised For) ด้วยภาษาพูดที่สุภาพ เป็นกันเอง อ่านง่าย เป็นธรรมชาติ เหมือนคนพิมพ์ส่งเอง ไม่ใช้ภาษาทางการแข็งๆ
 
             ข้อควรระวังสำคัญ:
-            - ห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress" หรือกล่าวถึงการเปลี่ยนสถานะเคส
+            - ห้ามกล่าวถึงการปรับสถานะหรือระบุชื่อสถานะเคสใดๆ ทั้งสิ้น (เช่น ห้ามเขียนว่า "ปรับสถานะเป็น Work In Progress", "เปลี่ยนสถานะ", "Assigned", "Work In Progress") ให้ใช้ภาษาพูดธรรมชาติแทน เช่น "ผมได้รับเรื่องไว้เรียบร้อยแล้วครับ ตอนนี้กำลังรีบตรวจสอบและแก้ไขให้ครับ"
+            - ใช้คำว่า "ผม" แทนตัวเองอย่างเป็นธรรมชาติ (ไม่ใช้ภาษาราชการแข็งๆ อย่าง "ทางทีมสนับสนุนระบบขอเรียนแจ้งว่า..." หรือ "จึงเรียนมาเพื่อโปรดทราบ")
 
             ข้อมูลเคสจาก ServiceNow:
             - หมายเลขเคส (Incident): {{displayCaseNumber}}
@@ -474,12 +941,12 @@ public sealed class CursorEmailDrafterService
             {{safeDesc}}
 
             ข้อกำหนดของอีเมล:
-            1. ขึ้นต้นคำทักทายอย่างสุภาพโดยอ้างอิงชื่อ Raised For / Raised By (หากมีชื่อ) เช่น "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง")
-            2. แจ้งให้ทราบว่าทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข {{displayCaseNumber}} เรียบร้อยแล้ว และจะรีบดำเนินการตรวจสอบและแก้ไขโดยเร็วที่สุด (ให้ใช้หมายเลข {{displayCaseNumber}} เสมอ และห้ามมีข้อความว่า "ขณะนี้ปรับสถานะเป็น Work In Progress")
-            3. สรุปประเด็นปัญหาจาก Short Description และ Description อย่างกระชับ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
-            4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) โดยแสดงเฉพาะวันที่ไม่ต้องระบุเวลา พร้อมแจ้งว่าจะอัปเดตความคืบหน้าให้ทราบเพิ่มเติมหากมีข้อมูลหรือดำเนินการเรียบร้อยแล้ว (ไม่ต้องเขียนวันที่ซ้ำซ้อนหลายย่อหน้าหากแสดงไว้ในกล่องสรุปแล้ว)
+            1. ขึ้นต้นคำทักทายอย่างสุภาพเป็นกันเองโดยอ้างอิงชื่อ Raised For / Raised By (หากมีชื่อ) เช่น "สวัสดีครับ คุณ..." หรือ "เรียน คุณ..." (ถ้าชื่อซ้ำกันให้ระบุเพียงครั้งเดียว ถ้าไม่มีชื่อให้ใช้ "สวัสดีครับ")
+            2. แจ้งด้วยภาษาพูดสุภาพว่าผมได้รับเรื่องเคสหมายเลข {{displayCaseNumber}} ไว้เรียบร้อยแล้ว และกำลังรีบตรวจสอบและแก้ไขให้อย่างเต็มที่ (ใช้หมายเลข {{displayCaseNumber}} เสมอ และห้ามพูดถึงชื่อสถานะหรือการปรับสถานะเด็ดขาด)
+            3. สรุปประเด็นปัญหาจาก Short Description และ Description อย่างกระชับ เป็นธรรมชาติ ถูกต้องตามข้อเท็จจริง ห้ามแต่งเติมข้อมูลที่ไม่มีอยู่ในข้อมูลเคส
+            4. ระบุกำหนดแล้วเสร็จโดยประมาณ ({{dueDate}}) โดยแสดงเฉพาะวันที่ไม่ต้องระบุเวลา พร้อมแจ้งว่าจะรีบอัปเดตความคืบหน้าให้ทราบเพิ่มเติมหากมีข้อมูลหรือดำเนินการเรียบร้อยแล้ว (ไม่ต้องเขียนวันที่ซ้ำซ้อนหลายย่อหน้าหากแสดงไว้ในกล่องสรุปแล้ว)
             5. ลงท้ายอีเมลทุกครั้งด้วยรูปแบบนี้เท่านั้น (ขึ้นบรรทัดใหม่ระหว่างคำลงท้ายและชื่อ):
-               ขอแสดงความนับถือ
+               ขอบคุณครับ
                {{signatureName}}
             6. การจัดรูปแบบ HTML (สำคัญมาก — ต้องสวยงาม อ่านง่าย และใช้ใน Outlook ได้ดี):
                - บังคับฟอนต์ทุกส่วนเป็น font-family: Tahoma, sans-serif; และขนาด font-size: 10pt; เท่านั้น (ห้ามใช้ฟอนต์อื่นหรือขนาดอื่น และไม่ต้องมี <html> หรือ <body> tag)
@@ -491,7 +958,7 @@ public sealed class CursorEmailDrafterService
             ให้ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอธิบายอื่นหรือ Markdown Code Fence ครอบ:
             {
               "subject": "หัวข้ออีเมลภาษาไทยที่สุภาพและมีหมายเลขเคส {{displayCaseNumber}}",
-              "html": "<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\"><p>...</p><div style=\"background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;\">...</div><p>ขอแสดงความนับถือ<br/>{{signatureName}}</p></div>"
+              "html": "<div style=\"font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;\"><p>...</p><div style=\"background-color: #f8f9fa; border-left: 4px solid #0f6cbd; padding: 10px 14px; margin: 12px 0;\">...</div><p>ขอบคุณครับ<br/>{{signatureName}}</p></div>"
             }
             """;
     }
@@ -578,9 +1045,9 @@ public sealed class CursorEmailDrafterService
         }
     }
 
-    private static string ResolveCursorCliExecutable(string configuredPath)
+    private static string ResolveCliExecutable(string configuredPath, string defaultCommand)
     {
-        var candidate = string.IsNullOrWhiteSpace(configuredPath) ? "agent" : configuredPath.Trim();
+        var candidate = string.IsNullOrWhiteSpace(configuredPath) ? defaultCommand : configuredPath.Trim();
 
         if (File.Exists(candidate))
         {
@@ -771,18 +1238,16 @@ public sealed class CursorEmailDrafterService
             .ToList();
 
         var greeting = greetingNames.Count > 0
-            ? $"เรียน คุณ{string.Join(" และ คุณ", greetingNames)}"
-            : isServiceRequest
-                ? "เรียน ท่านผู้ขอรับบริการและผู้เกี่ยวข้อง"
-                : "เรียน ท่านผู้แจ้งและผู้เกี่ยวข้อง";
+            ? $"สวัสดีครับ คุณ{string.Join(" และ คุณ", greetingNames)}"
+            : "สวัสดีครับ";
 
         var subjectTitle = string.IsNullOrWhiteSpace(shortDescription)
-            ? (isServiceRequest ? "แจ้งรับคำขอและอยู่ระหว่างดำเนินการ" : "แจ้งรับทราบและอยู่ระหว่างดำเนินการตรวจสอบ")
+            ? (isServiceRequest ? "รับคำขอและกำลังเริ่มดำเนินการให้ครับ" : "รับเรื่องและกำลังเริ่มตรวจสอบให้ครับ")
             : Truncate(shortDescription, 120);
 
         var subject = isServiceRequest
-            ? $"[{displayCaseNumber}] แจ้งรับคำขอและอยู่ระหว่างดำเนินการ - {subjectTitle}"
-            : $"[{displayCaseNumber}] แจ้งรับทราบปัญหาและดำเนินการตรวจสอบ - {subjectTitle}";
+            ? $"[{displayCaseNumber}] รับคำขอและกำลังดำเนินการให้ครับ - {subjectTitle}"
+            : $"[{displayCaseNumber}] รับเรื่องและกำลังตรวจสอบให้ครับ - {subjectTitle}";
         var dueDate = ResolveBusinessDueDateDisplay(result.DueDate, "-");
         var signatureName = ResolveSignatureName(ctx);
 
@@ -791,14 +1256,14 @@ public sealed class CursorEmailDrafterService
             : $"<p style=\"margin: 8px 0 0 0; font-family: Tahoma, sans-serif; font-size: 10pt;\"><strong>รายละเอียดเพิ่มเติม:</strong><br/>{WebUtility.HtmlEncode(Truncate(description, 1500)).Replace("\n", "<br/>")}</p>";
 
         var openingText = isServiceRequest
-            ? $"ทางทีมได้รับคำขอและรายละเอียดของรายการหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> เรียบร้อยแล้ว และอยู่ระหว่างดำเนินการตามคำขอให้โดยเร็วที่สุด"
-            : $"ทางทีมได้รับทราบปัญหาและรายละเอียดของเคสหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> เรียบร้อยแล้ว และจะรีบดำเนินการตรวจสอบและแก้ไขให้โดยเร็วที่สุด";
+            ? $"ผมได้รับคำขอหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> ไว้เรียบร้อยแล้วครับ ตอนนี้กำลังเริ่มดำเนินการให้ตามรายละเอียดที่แจ้งมาครับ"
+            : $"ผมได้รับเรื่องเคสหมายเลข <strong>{WebUtility.HtmlEncode(displayCaseNumber)}</strong> ไว้เรียบร้อยแล้วครับ ตอนนี้กำลังรีบตรวจสอบและแก้ไขให้อยู่นะครับ";
 
         var caseNumberLabel = isServiceRequest ? "หมายเลขคำขอ" : "หมายเลขเคส";
         var titleLabel = isServiceRequest ? "หัวข้อคำขอ" : "หัวข้อปัญหา";
         var closingText = isServiceRequest
-            ? "หากมีความคืบหน้าหรือดำเนินการเรียบร้อยแล้ว ทางทีมจะรีบแจ้งให้ทราบเพิ่มเติมครับ"
-            : "หากมีความคืบหน้าหรือดำเนินการตรวจสอบเรียบร้อยแล้ว ทางทีมจะรีบแจ้งให้ทราบเพิ่มเติมครับ";
+            ? "หากมีความคืบหน้าหรือดำเนินการเรียบร้อยแล้ว ผมจะรีบมาอัปเดตให้ทราบนะครับ"
+            : "หากมีความคืบหน้าหรือตรวจสอบเรียบร้อยแล้ว ผมจะรีบมาอัปเดตให้ทราบนะครับ";
 
         var html = $"""
             <div style="font-family: Tahoma, sans-serif; font-size: 10pt; color: #222; line-height: 1.6;">
@@ -811,7 +1276,7 @@ public sealed class CursorEmailDrafterService
                 {detailHtml}
               </div>
               <p style="font-family: Tahoma, sans-serif; font-size: 10pt;">{closingText}</p>
-              <p style="margin-top: 16px; font-family: Tahoma, sans-serif; font-size: 10pt;">ขอแสดงความนับถือ<br/>{WebUtility.HtmlEncode(signatureName)}</p>
+              <p style="margin-top: 16px; font-family: Tahoma, sans-serif; font-size: 10pt;">ขอบคุณครับ<br/>{WebUtility.HtmlEncode(signatureName)}</p>
             </div>
             """;
 

@@ -110,6 +110,47 @@ public sealed class ServiceNowTicketDiscoveryService
         return await FetchTicketsFromListQueryAsync(page, cleanTable, cleanDateField, encodedQuery);
     }
 
+    /// <summary>
+    /// ค้นหาเคสที่ Active = true, Assigned to = Me และมี State ตรงกับรายการสถานะที่กำหนด (เช่น Work In Progress หรือ Pending)
+    /// สำหรับ Job 4 อัปเดต Work notes ประจำวันศุกร์
+    /// </summary>
+    public async Task<IReadOnlyList<DiscoveredTicketSummary>> DiscoverMyFridayWorkNotesTicketsAsync(
+        IPage page,
+        string tableName,
+        string dateFieldName,
+        IReadOnlyList<string> targetStates)
+    {
+        var cleanTable = tableName.Trim();
+        var cleanDateField = dateFieldName.Trim();
+        var encodedQuery = ServiceNowRouteHelper.BuildFridayWorkNotesEncodedQuery(_settings.AutoFridayWorkNotes);
+        var stateLabel = string.Join(" / ", targetStates);
+
+        Console.WriteLine("-------------------------------------------------------------------------");
+        Console.WriteLine($"[JOB 4 - DISCOVER] กำลังค้นหาเคส '{cleanTable}' ที่มีสถานะ '{stateLabel}'");
+        Console.WriteLine($"[FILTER]           Active = true | Assigned to = Me | State IN ({stateLabel})");
+
+        var allActiveRows = await FetchTicketsFromListQueryAsync(page, cleanTable, cleanDateField, encodedQuery);
+        if (allActiveRows.Count == 0)
+        {
+            return [];
+        }
+
+        var hasStateColumnInList = allActiveRows.Any(r => !string.IsNullOrWhiteSpace(r.ListDisplayedState));
+        if (hasStateColumnInList)
+        {
+            return allActiveRows
+                .Where(r => !string.IsNullOrWhiteSpace(r.ListDisplayedState) &&
+                            targetStates.Any(s => string.Equals(
+                                r.ListDisplayedState.Trim(),
+                                s.Trim(),
+                                StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+        }
+
+        Console.WriteLine($"[INFO] ไม่พบคอลัมน์ State บนหน้าตาราง '{cleanTable}_list' ระบบจะตรวจสถานะบนหน้าฟอร์มรายเคสแทน");
+        return allActiveRows;
+    }
+
     private async Task<IReadOnlyList<DiscoveredTicketSummary>> FetchTicketsFromListQueryAsync(
         IPage page,
         string tableName,

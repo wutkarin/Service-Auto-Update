@@ -63,6 +63,19 @@ public static class ServiceNowRouteHelper
     }
 
     /// <summary>
+    /// สร้าง Encoded Query สำหรับ Job 4 (วันศุกร์): ดึงเคสที่ Active = true และ Assigned to = Me
+    /// </summary>
+    public static string BuildFridayWorkNotesEncodedQuery(AutoFridayWorkNotesSettings options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.CustomEncodedQuery))
+        {
+            return options.CustomEncodedQuery.Trim();
+        }
+
+        return $"active=true^assigned_toDYNAMIC{DynamicMeFilterSysId}^ORDERBYsys_created_on";
+    }
+
+    /// <summary>
     /// สร้าง Encoded Query สำหรับดึงเคสที่ Active = true, Assigned to = Me และไม่มีการอัปเดตเกิน InactiveForDays วัน
     /// (sys_updated_on เก่ากว่า N*24 ชั่วโมง)
     /// </summary>
