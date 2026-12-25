@@ -208,8 +208,13 @@ public sealed class CursorEmailDrafterService
             if (success && TryExtractWorkNotesText(rawOutput, out var noteText) &&
                 !string.IsNullOrWhiteSpace(noteText))
             {
-                Console.WriteLine($"[AI]     สร้าง Work notes สำหรับเคส {request.TicketNumber} ({providerLabel}) สำเร็จ: {Truncate(noteText, 140)}");
-                return noteText.Trim();
+                if (!IsFridayRanking(request) || !ContainsCompletionEstimate(noteText))
+                {
+                    Console.WriteLine($"[AI]     สร้าง Work notes สำหรับเคส {request.TicketNumber} ({providerLabel}) สำเร็จ: {Truncate(noteText, 140)}");
+                    return noteText.Trim();
+                }
+
+                errorDetail = "State reason เป็น Ranking แต่ข้อความมีกำหนดแล้วเสร็จ";
             }
 
             var detail = !string.IsNullOrWhiteSpace(errorDetail)
@@ -623,7 +628,16 @@ public sealed class CursorEmailDrafterService
 
         if (request.IsFridayWeeklyUpdate)
         {
-            var currentDueDate = ResolveBusinessDueDateDisplay(request.CurrentDueDate ?? request.NewDueDate, "(ยังไม่ระบุวันที่)");
+            var isRanking = IsFridayRanking(request);
+            var currentDueDate = isRanking
+                ? null
+                : ResolveBusinessDueDateDisplay(request.CurrentDueDate ?? request.NewDueDate, "(ยังไม่ระบุวันที่)");
+            var dueDateInfo = isRanking
+                ? "- กำหนดแล้วเสร็จ: ไม่ต้องระบุ เนื่องจาก State reason เป็น Ranking"
+                : $"- กำหนดแล้วเสร็จ ({request.DateFieldName ?? "due_date"}): {currentDueDate}";
+            var dueDateInstruction = isRanking
+                ? "State reason เป็น Ranking: ห้ามระบุหรือคาดการณ์วันกำหนดแล้วเสร็จหรือวันส่งมอบ แม้จะมีวันที่อยู่ในข้อมูลอื่น"
+                : $"ระบุให้ชัดเจนว่าคาดว่าจะแล้วเสร็จภายในวันไหน โดยอ้างอิงจาก \"กำหนดแล้วเสร็จ\" ({currentDueDate}) ให้แสดงเฉพาะวันที่ (yyyy-MM-dd) ไม่ต้องระบุเวลา (หากยังไม่ระบุวันที่ ให้แจ้งว่ากำลังเร่งดำเนินการและจะแจ้งกำหนดแล้วเสร็จให้ทราบโดยเร็ว)";
             var currentState = string.IsNullOrWhiteSpace(request.PreviousState) ? "Work In Progress" : request.PreviousState.Trim();
             var stateReason = string.IsNullOrWhiteSpace(request.StateReason) ? "(ไม่มี)" : request.StateReason.Trim();
             var additionalContext = string.IsNullOrWhiteSpace(request.AdditionalContextNote)
@@ -635,14 +649,14 @@ public sealed class CursorEmailDrafterService
 
             return $$"""
                 คุณคือผู้ช่วยเขียน Work notes ประจำสัปดาห์ (วันศุกร์) บนระบบ ServiceNow ในมุมมองของผู้รับผิดชอบเคสโดยตรง (แทนตัวเองว่า "ผม")
-                กรุณาเขียนข้อความ Work notes ภาษาไทยที่สุภาพ เป็นกันเอง อ่านง่าย จริงใจ และเป็นธรรมชาติ (ความยาว 3-4 ประโยค) เพื่ออัปเดตความคืบหน้าประจำวันศุกร์ลงใน Task
+                กรุณาเขียนข้อความ Work notes ภาษาไทยที่สุภาพ เป็นกันเอง อ่านง่าย จริงใจ และเป็นธรรมชาติ ความยาว 2-3 ประโยค ประมาณ 180-250 ตัวอักษร เพื่ออัปเดตความคืบหน้าประจำวันศุกร์ลงใน Task
 
                 ข้อมูลเคสปัจจุบัน:
                 - ประเภทงาน: {{taskTypeLabel}}
                 - หมายเลข Task: {{request.TicketNumber}}
                 - สถานะปัจจุบัน (State): {{currentState}}
                 - เหตุผลสถานะ (State reason): {{stateReason}}
-                - กำหนดแล้วเสร็จ ({{request.DateFieldName ?? "due_date"}}): {{currentDueDate}}
+                {{dueDateInfo}}
                 - หัวข้อ (Short Description): {{safeShortDesc}}
                 - รายละเอียด (Description): {{safeDesc}}
                 - สถานการณ์/หมายเหตุเพิ่มเติมจากผู้รับผิดชอบ: {{additionalContext}}
@@ -653,21 +667,21 @@ public sealed class CursorEmailDrafterService
                 ข้อกำหนดสำคัญ:
                 1. เป็นข้อความธรรมดา (Plain Text) เท่านั้น ห้ามใช้ HTML, ห้ามใช้ Markdown (** หรือ #), ห้ามใส่คำทักทายหรือคำลงท้ายแบบอีเมล
                 2. ใช้สรรพนามแทนตัวเองว่า "ผม" เท่านั้น (ห้ามใช้คำว่า "ทีม" หรือ "ทางทีม") เพราะเคสนี้ Assign มาที่ผมโดยตรง
-                3. ใช้ภาษาที่สุภาพและเป็นกันเองมากขึ้น เหมือนผมพิมพ์อัปเดตให้เพื่อนร่วมงาน/ผู้ใช้งานอ่านเอง ไม่แข็งหรือเป็นทางการเกินไป และมีความยาว 3-4 ประโยค
+                3. ใช้ภาษาที่สุภาพและเป็นกันเอง เหมือนผมพิมพ์อัปเดตเอง ไม่แข็งหรือเป็นทางการเกินไป เขียน 2-3 ประโยค ประมาณ 180-250 ตัวอักษร โดยไม่เพิ่มข้อความเพื่อให้ครบความยาว
                 4. ห้ามทวนหรือระบุชื่อสถานะ (เช่น ห้ามเขียนว่า "ขณะนี้อยู่ในสถานะ Pending" หรือ "อยู่ในสถานะ Work In Progress") ให้สื่อเป็นเหตุผลหรือความคืบหน้าโดยตรงแทน
-                5. ระบุให้ชัดเจนว่าคาดว่าจะแล้วเสร็จภายในวันไหน โดยอ้างอิงจาก "กำหนดแล้วเสร็จ" ({{currentDueDate}}) ให้แสดงเฉพาะวันที่ (yyyy-MM-dd) ไม่ต้องระบุเวลา (หากยังไม่ระบุวันที่ ให้แจ้งว่ากำลังเร่งดำเนินการและจะแจ้งกำหนดแล้วเสร็จให้ทราบโดยเร็ว)
+                5. {{dueDateInstruction}}
                 6. อธิบายเหตุผลหรือความคืบหน้าสั้นๆ ให้สอดคล้องกับข้อมูลเคสและบริบทงานปัจจุบัน:
                    - หากมี State reason ให้สื่อเหตุผลสั้นๆ ตาม State reason นั้นอย่างสุภาพและเป็นธรรมชาติ
                    - หากหมายเลข {{request.TicketNumber}} ปรากฏอยู่ใน Timesheet รอบล่าสุด ให้อ้างอิงความคืบหน้าของเคสนี้ให้สอดคล้องกัน
-                   - หากมีงานด่วนหรือภาระงานอื่นใน Timesheet รอบล่าสุด หรือมี "สถานการณ์/หมายเหตุเพิ่มเติมจากผู้รับผิดชอบ" สามารถนำมาอธิบายภาพรวมภาระงานอย่างสุภาพและเป็นธรรมชาติได้ แต่ห้ามระบุหมายเลขเคสของงานอื่นที่ไม่เกี่ยวข้องลงใน Work notes ของเคสนี้
+                   - หากงานด่วนหรือ "สถานการณ์/หมายเหตุเพิ่มเติมจากผู้รับผิดชอบ" เกี่ยวข้องกับความคืบหน้าของเคสนี้ ให้กล่าวถึงอย่างสั้นๆ เท่านั้น และห้ามระบุหมายเลขเคสของงานอื่นที่ไม่เกี่ยวข้อง
                    - ห้ามแต่งเติมข้อเท็จจริงทางเทคนิคที่ไม่มีอยู่ในข้อมูล
-                7. ห้ามใช้คำว่า "ขอความเห็นใจ" ให้ปิดท้ายอย่างสุภาพและเป็นกันเอง เช่น ขออภัยในความไม่สะดวก และหากมีความคืบหน้าเพิ่มเติมจะรีบอัปเดตให้ทราบครับ
+                7. ห้ามใช้คำว่า "ขอความเห็นใจ" และไม่ต้องเพิ่มคำขอโทษหรือข้อความว่าจะอัปเดตความคืบหน้าที่ซ้ำซ้อน
                 8. หากเป็น Service Request / Catalog Task (sc_task) ห้ามใช้คำว่า "ปัญหา" หรือ "แก้ไขปัญหา" ให้ใช้คำว่า "คำขอ" หรือ "ดำเนินการตามคำขอ" แทน
 
                 รูปแบบคำตอบ:
                 ตอบกลับเป็น JSON Object เพียงอย่างเดียวเท่านั้น ห้ามมีข้อความอื่นหรือ Markdown Code Fence ครอบ:
                 {
-                  "work_notes": "ข้อความ Work notes ภาษาไทย 3-4 ประโยค"
+                  "work_notes": "ข้อความ Work notes ภาษาไทย 2-3 ประโยค ประมาณ 180-250 ตัวอักษร"
                 }
                 """;
         }
@@ -712,27 +726,38 @@ public sealed class CursorEmailDrafterService
 
         if (request.IsFridayWeeklyUpdate)
         {
+            if (IsFridayRanking(request))
+            {
+                var rankingPhrase = isServiceRequest
+                    ? "ขณะนี้คำขออยู่ระหว่างการจัดลำดับความสำคัญครับ"
+                    : "ขณะนี้งานอยู่ระหว่างการจัดลำดับความสำคัญครับ";
+                var context = request.AdditionalContextNote?.Trim();
+                return string.IsNullOrWhiteSpace(context) || ContainsCompletionEstimate(context)
+                    ? rankingPhrase
+                    : $"{rankingPhrase} {context}";
+            }
+
             var dueStr = ResolveBusinessDueDateDisplay(request.CurrentDueDate ?? request.NewDueDate, "");
             var duePhrase = string.IsNullOrWhiteSpace(dueStr)
-                ? "โดยผมจะรีบดำเนินการและแจ้งกำหนดแล้วเสร็จให้ทราบอีกทีครับ"
-                : $"เบื้องต้นผมประเมินว่าจะแล้วเสร็จภายในวันที่ {dueStr} ครับ";
+                ? "ผมจะแจ้งกำหนดแล้วเสร็จให้ทราบอีกครั้งครับ"
+                : $"คาดว่าจะแล้วเสร็จภายในวันที่ {dueStr} ครับ";
             var extraContextPhrase = string.IsNullOrWhiteSpace(request.AdditionalContextNote)
                 ? ""
-                : $" พอดี{request.AdditionalContextNote.Trim()} เลยอาจใช้เวลาในการจัดคิวงานเพิ่มขึ้นเล็กน้อยครับ";
+                : $" {request.AdditionalContextNote.Trim()}";
             var state = request.PreviousState?.Trim() ?? "Work In Progress";
 
             if (state.Equals("Pending", StringComparison.OrdinalIgnoreCase))
             {
                 var reasonPart = string.IsNullOrWhiteSpace(request.StateReason)
-                    ? "ตอนนี้ผมยังอยู่ระหว่างรอข้อมูลและประสานงานกับผู้เกี่ยวข้องเพิ่มเติมอยู่ครับ"
-                    : $"ตอนนี้ผมยังติดขั้นตอนในส่วนของ {request.StateReason.Trim()} อยู่ครับ";
-                return $"อัปเดตความคืบหน้าประจำสัปดาห์ครับ {reasonPart} {duePhrase}{extraContextPhrase} ผมยังคงติดตามงานนี้ให้อยู่อย่างต่อเนื่อง หากมีความคืบหน้าเพิ่มเติมจะรีบมาอัปเดตให้ทราบนะครับ ขออภัยในความไม่สะดวกด้วยครับ";
+                    ? "ตอนนี้ผมยังอยู่ระหว่างติดตามงานครับ"
+                    : $"ตอนนี้ผมยังติดขั้นตอน {request.StateReason.Trim()} ครับ";
+                return $"{reasonPart} {duePhrase}{extraContextPhrase}";
             }
 
             var workPhrase = isServiceRequest
-                ? "ตอนนี้ผมกำลังทยอยดำเนินการตามคำขอให้อยู่อย่างต่อเนื่องครับ"
-                : "ตอนนี้ผมกำลังไล่ตรวจสอบและแก้ไขให้อยู่อย่างต่อเนื่องครับ";
-            return $"อัปเดตความคืบหน้าประจำสัปดาห์ครับ {workPhrase} {duePhrase}{extraContextPhrase} หากมีความคืบหน้าเพิ่มเติมผมจะรีบมาอัปเดตให้ทราบนะครับ ขออภัยในความไม่สะดวกด้วยครับ";
+                ? "ตอนนี้ผมกำลังดำเนินการตามคำขอครับ"
+                : "ตอนนี้ผมกำลังตรวจสอบและแก้ไขครับ";
+            return $"{workPhrase} {duePhrase}{extraContextPhrase}";
         }
 
         var oldDueDate = ResolveBusinessDueDateDisplay(request.PreviousDueDate, "");
@@ -774,6 +799,16 @@ public sealed class CursorEmailDrafterService
 
         return $"อัปเดตข้อมูลรายการ {request.TicketNumber} เรียบร้อยแล้ว";
     }
+
+    private static bool IsFridayRanking(WorkNotesDraftRequest request) =>
+        request.IsFridayWeeklyUpdate &&
+        string.Equals(request.StateReason?.Trim(), "Ranking", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContainsCompletionEstimate(string text) =>
+        Regex.IsMatch(text,
+            @"(?:คาด|ประมาณ|น่าจะ|ตั้งเป้า|วางแผน).{0,100}?(?:เสร็จ|ส่งมอบ)|(?:เสร็จ|ส่งมอบ).{0,60}?(?:ภายใน|ไม่เกิน|วันที่)|(?:กำหนด(?:วัน)?(?:แล้วเสร็จ|ส่งมอบ|ส่ง)|ครบกำหนด|ภายในวันที่)|\b(?:deadline|due\s*date|estimated\s+completion)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline,
+            TimeSpan.FromSeconds(1));
 
     private static bool TryExtractWorkNotesText(string rawOutput, out string workNotes)
     {
